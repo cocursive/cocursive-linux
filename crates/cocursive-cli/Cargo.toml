@@ -1,0 +1,20 @@
+[package]
+name = "cocursive-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "cocursive"
+path = "src/main.rs"
+
+[dependencies]
+linux-compute-engine = { path = "../linux-compute-engine" }
+linux-crypto-trust = { path = "../linux-crypto-trust" }
+linux-hardware-guard = { path = "../linux-hardware-guard" }
+linux-mesh-client = { path = "../linux-mesh-client" }
+serde = { workspace = true }
+serde_json = { workspace = true }

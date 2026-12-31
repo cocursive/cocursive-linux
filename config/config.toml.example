@@ -1,0 +1,42 @@
+# ~/.config/cocursive/config.toml (chmod 0600)
+# Example configuration for CoCursive Linux Zero-Trust Node (v0.5.0)
+
+# Coordinator endpoint (public hosts strictly require https://)
+server_url = "https://cocursive.com"
+
+# Human-readable label shown in your cocursive.com Linked Devices table
+node_name = "homelab-linux-x64"
+
+# Geographic cluster hint for Anti-Zig-Zag continental pipeline grouping:
+# EuEast | EuWest | UsEast | UsWest | ApSouth | ApEast
+region = "EuEast"
+
+# Compute workload mode:
+# - "hybrid" (recommended): alternates FWHT Split-Layer PoUC & Multi-Thread Policy VM Tournaments + /ws/signal Quorum
+# - "forge": Multi-Thread Policy VM Tournaments only
+# - "split": FWHT Split-Layer verification only (requires paired account)
+mode = "hybrid"
+
+# Multi-threading preset: "eco" | "balanced" | "performance" | "max"
+profile = "balanced"
+
+# Explicit worker thread count (0 = auto-sized by profile, physical cores & cgroup cpu.max)
+threads = 0
+
+# Optional Linux cpuset pinning mask (e.g. "0-3,8-11"; empty = automatic P-core selection)
+cpuset = ""
+
+# Average CPU duty-cycle limit percentage (10..100; 0 = profile default: 35 eco, 80 balanced, 100 perf/max)
+cpu_limit_pct = 0
+
+# Optional hard resident memory cap in MB (0 = automatic host/cgroup v2 safe budget)
+max_ram_mb = 0
+
+# CPU thermal pause threshold in Celsius (0.0 = profile default: 75.0 eco, 85.0 balanced/perf/max; resumes at -10°C)
+max_temp_c = 0.0
+
+# Evolutionary candidates evaluated per worker thread during each 5.4s tournament cycle (4..256)
+proposals_per_thread = 16
+
+# Optional 64-hex-char offline Ed25519 root public key enforced on /api/shards/manifest signatures
+trusted_manifest_pubkey_hex = ""

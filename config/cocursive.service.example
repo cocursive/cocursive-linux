@@ -1,0 +1,30 @@
+# ~/.config/systemd/user/cocursive.service
+# Generated automatically via: `cocursive service install --user`
+
+[Unit]
+Description=CoCursive / AetherMesh Zero-Trust Distributed AI Compute Node
+Documentation=https://github.com/cocursive/cocursive-linux
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart="%h/.local/bin/cocursive" start --headless
+ExecStop="%h/.local/bin/cocursive" stop
+Restart=on-failure
+RestartSec=8
+Environment=NO_COLOR=1
+
+# Zero-Trust OS Sandboxing (100% Rootless)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths="%h/.config/cocursive" "%h/.local/share/cocursive"
+
+[Install]
+WantedBy=default.target

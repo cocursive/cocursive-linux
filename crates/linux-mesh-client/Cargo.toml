@@ -1,0 +1,16 @@
+[package]
+name = "linux-mesh-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+linux-compute-engine = { path = "../linux-compute-engine" }
+linux-crypto-trust = { path = "../linux-crypto-trust" }
+linux-hardware-guard = { path = "../linux-hardware-guard" }
+ring = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+webpki-roots = { workspace = true }

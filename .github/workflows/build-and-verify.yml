@@ -1,0 +1,132 @@
+name: Build & Verify Linux Static Zero-Trust Binaries
+
+on:
+  push:
+    branches: [main, master]
+    tags:
+      - "v*"
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN_VERSION: "1.101.0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-and-reproducible-musl-build:
+    name: Zero-Trust Tests & Pure-musl Static Release (x86_64 + aarch64)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Zig (pure musl C cross-compiler for ring 0.17) & QEMU ARM64 user-mode
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - name: Install qemu-user-static for live ARM64 NEON verification
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-static binutils
+
+      - name: Set up pinned Rust ${{ env.RUST_TOOLCHAIN_VERSION }} + musl targets
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+          components: clippy,rustfmt
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - name: Cache Cargo registry and target directory
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cocursive-linux-v050-zig-${{ hashFiles('**/Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cocursive-linux-v050-zig-
+
+      - name: Run locked workspace unit tests, Clippy & Zero-Trust end-to-end self-test
+        run: |
+          cargo test --workspace --locked
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo run --release --locked -p cocursive-cli -- self-test --json
+          cargo run --release --locked -p cocursive-cli -- bench --threads 1,2 --json
+
+      - name: Build reproducible pure-musl static binaries (x86_64 & aarch64 via cargo-zigbuild)
+        run: |
+          CARGO_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          RUSTUP_DIR="${RUSTUP_HOME:-$HOME/.rustup}"
+          REPRO_FLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/workspace --remap-path-prefix=${CARGO_DIR}=/cargo --remap-path-prefix=${RUSTUP_DIR}=/rustup"
+
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static ${REPRO_FLAGS}"
+          cargo zigbuild --release --locked --target x86_64-unknown-linux-musl -p cocursive-cli
+
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static ${REPRO_FLAGS}"
+          cargo zigbuild --release --locked --target aarch64-unknown-linux-musl -p cocursive-cli
+
+      - name: Verify pure static ELF linkage & execute ARM64 NEON binary under QEMU
+        run: |
+          for BIN in target/x86_64-unknown-linux-musl/release/cocursive target/aarch64-unknown-linux-musl/release/cocursive; do
+            file "${BIN}"
+            if readelf -d "${BIN}" | grep -q "(NEEDED)"; then
+              echo "ERROR: ${BIN} contains dynamic NEEDED dependencies!"
+              readelf -d "${BIN}"
+              exit 1
+            fi
+            if readelf -V "${BIN}" | grep -q "GLIBC_"; then
+              echo "ERROR: ${BIN} leaked GNU glibc symbol versions into musl target!"
+              readelf -V "${BIN}"
+              exit 1
+            fi
+          done
+
+          target/x86_64-unknown-linux-musl/release/cocursive self-test --json
+          qemu-aarch64-static target/aarch64-unknown-linux-musl/release/cocursive self-test --json
+          qemu-aarch64-static target/aarch64-unknown-linux-musl/release/cocursive bench --threads 1,2 --json
+
+      - name: Package release archives & generate authentic SHA-256 + linux-version.json manifest
+        run: |
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-musl/release/cocursive dist/cocursive-linux-x86_64
+          cp target/aarch64-unknown-linux-musl/release/cocursive dist/cocursive-linux-aarch64
+          chmod 0755 dist/cocursive-linux-x86_64 dist/cocursive-linux-aarch64
+
+          tar -czf dist/cocursive-linux-x86_64.tar.gz -C dist cocursive-linux-x86_64 -C .. LICENSE README.md SECURITY.md
+          tar -czf dist/cocursive-linux-aarch64.tar.gz -C dist cocursive-linux-aarch64 -C .. LICENSE README.md SECURITY.md
+
+          cd dist
+          sha256sum cocursive-linux-x86_64 cocursive-linux-aarch64 *.tar.gz | tee SHA256SUMS.txt
+          sha256sum cocursive-linux-x86_64.tar.gz > cocursive-linux-x86_64.sha256
+          sha256sum cocursive-linux-aarch64.tar.gz > cocursive-linux-aarch64.sha256
+
+          SHA_X64="$(awk '{print $1}' cocursive-linux-x86_64.sha256)"
+          SHA_ARM="$(awk '{print $1}' cocursive-linux-aarch64.sha256)"
+          cat > linux-version.json <<EOF
+          {"version_code":10,"version_name":"0.5.0","release_published":true,"download_url_x86_64":"https://github.com/cocursive/cocursive-linux/releases/download/v0.5.0/cocursive-linux-x86_64.tar.gz","sha256_x86_64":"${SHA_X64}","download_url_aarch64":"https://github.com/cocursive/cocursive-linux/releases/download/v0.5.0/cocursive-linux-aarch64.tar.gz","sha256_aarch64":"${SHA_ARM}","github_release_url":"https://github.com/cocursive/cocursive-linux/releases/tag/v0.5.0","notes":"v0.5.0: Zero-Trust multi-threaded Linux native node (pure-musl static x86_64 & aarch64, AVX2/NEON SIMD, BLAKE3 resumable shard verification, hierarchical cgroups v2 & thermal hysteresis, and JSON output for AI-managed servers)."}
+          EOF
+
+      - name: Upload static Linux binaries, SHA256SUMS & ready-to-deploy linux-version.json
+        uses: actions/upload-artifact@v4
+        with:
+          name: cocursive-linux-v0.5.0-static-musl
+          path: |
+            dist/cocursive-linux-x86_64
+            dist/cocursive-linux-aarch64
+            dist/*.tar.gz
+            dist/*.sha256
+            dist/SHA256SUMS.txt
+            dist/linux-version.json

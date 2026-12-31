@@ -1,0 +1,33 @@
+# Rust build artifacts
+/target
+
+# Local runtime state, worker credentials & Ed25519 keys (NEVER commit secrets)
+*.key
+*.pem
+credentials.json
+node_identity.key
+node_identity.json
+config.toml
+!config/config.toml.example
+status.json
+runtime_control.json
+daemon.lock
+cocursive.sock
+
+# Downloaded or staged GGUF shards
+/models/
+*.gguf
+*.bin
+*.part
+
+# Packaged release archives
+*.tar.gz
+*.tgz
+*.deb
+*.rpm
+
+# IDE & OS metadata
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
