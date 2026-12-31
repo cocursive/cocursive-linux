@@ -30,10 +30,10 @@ jobs:
         with:
           version: 0.13.0
 
-      - name: Install qemu-user-static for live ARM64 NEON verification
+      - name: Install QEMU ARM64 user-mode for live NEON verification
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-user-static binutils
+          sudo apt-get install -y qemu-user binutils || sudo apt-get install -y qemu-user-static binutils
 
       - name: Set up pinned Rust ${{ env.RUST_TOOLCHAIN_VERSION }} + musl targets
         uses: dtolnay/rust-toolchain@master
@@ -95,8 +95,9 @@ jobs:
           done
 
           target/x86_64-unknown-linux-musl/release/cocursive self-test --json
-          qemu-aarch64-static target/aarch64-unknown-linux-musl/release/cocursive self-test --json
-          qemu-aarch64-static target/aarch64-unknown-linux-musl/release/cocursive bench --threads 1,2 --json
+          QEMU_BIN="$(command -v qemu-aarch64 || command -v qemu-aarch64-static)"
+          "${QEMU_BIN}" target/aarch64-unknown-linux-musl/release/cocursive self-test --json
+          "${QEMU_BIN}" target/aarch64-unknown-linux-musl/release/cocursive bench --threads 1,2 --json
 
       - name: Package release archives & generate authentic SHA-256 + linux-version.json manifest
         run: |
@@ -115,9 +116,8 @@ jobs:
 
           SHA_X64="$(awk '{print $1}' cocursive-linux-x86_64.sha256)"
           SHA_ARM="$(awk '{print $1}' cocursive-linux-aarch64.sha256)"
-          cat > linux-version.json <<EOF
-          {"version_code":10,"version_name":"0.5.0","release_published":true,"download_url_x86_64":"https://github.com/cocursive/cocursive-linux/releases/download/v0.5.0/cocursive-linux-x86_64.tar.gz","sha256_x86_64":"${SHA_X64}","download_url_aarch64":"https://github.com/cocursive/cocursive-linux/releases/download/v0.5.0/cocursive-linux-aarch64.tar.gz","sha256_aarch64":"${SHA_ARM}","github_release_url":"https://github.com/cocursive/cocursive-linux/releases/tag/v0.5.0","notes":"v0.5.0: Zero-Trust multi-threaded Linux native node (pure-musl static x86_64 & aarch64, AVX2/NEON SIMD, BLAKE3 resumable shard verification, hierarchical cgroups v2 & thermal hysteresis, and JSON output for AI-managed servers)."}
-          EOF
+          printf '%s\n' "{\"version_code\":10,\"version_name\":\"0.5.0\",\"release_published\":true,\"download_url_x86_64\":\"https://github.com/cocursive/cocursive-linux/releases/download/v0.5.0/cocursive-linux-x86_64.tar.gz\",\"sha256_x86_64\":\"${SHA_X64}\",\"download_url_aarch64\":\"https://github.com/cocursive/cocursive-linux/releases/download/v0.5.0/cocursive-linux-aarch64.tar.gz\",\"sha256_aarch64\":\"${SHA_ARM}\",\"github_release_url\":\"https://github.com/cocursive/cocursive-linux/releases/tag/v0.5.0\",\"notes\":\"v0.5.0: Zero-Trust multi-threaded Linux native node (pure-musl static x86_64 & aarch64, AVX2/NEON SIMD, BLAKE3 resumable shard verification, hierarchical cgroups v2 & thermal hysteresis, and JSON output for AI-managed servers).\"}" > linux-version.json
+          cat linux-version.json
 
       - name: Upload static Linux binaries, SHA256SUMS & ready-to-deploy linux-version.json
         uses: actions/upload-artifact@v4
