@@ -334,17 +334,69 @@ fn op_dst_and_reads(op: &VmOp) -> (Option<u8>, [Option<u8>; 4]) {
     }
 }
 
-pub fn prune_dead_vm_instructions(instructions: &[VmOp]) -> Vec<VmOp> {
-    if instructions.is_empty()
-        || instructions
-            .iter()
-            .any(|op| matches!(op, VmOp::RepeatBlock { .. }))
-    {
-        return instructions.to_vec();
+fn unroll_repeat_blocks_bounded(instructions: &[VmOp]) -> Option<Vec<VmOp>> {
+    let len = instructions.len();
+    let mut out = Vec::with_capacity(len.min(MAX_VM_STEPS));
+    let mut steps = 0usize;
+    let mut pc = 0usize;
+    let mut loop_stack: Vec<(usize, usize, u8)> = Vec::new();
+
+    while pc < len {
+        steps += 1;
+        if steps > MAX_VM_STEPS {
+            return None;
+        }
+        match instructions[pc] {
+            VmOp::RepeatBlock { span, count } => {
+                if span > 0 && count > 0 {
+                    let start = pc + 1;
+                    let end = (start + (span as usize)).min(len);
+                    if start < end {
+                        loop_stack.push((start, end, count));
+                    }
+                }
+            }
+            ref op => out.push(op.clone()),
+        }
+        pc += 1;
+        while let Some(&(start, end, rem)) = loop_stack.last() {
+            if pc == end {
+                loop_stack.pop();
+                if rem > 1 {
+                    loop_stack.push((start, end, rem - 1));
+                    pc = start;
+                    break;
+                } else if rem == 1 {
+                    pc = start;
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
     }
+    Some(out)
+}
+
+pub fn prune_dead_vm_instructions(instructions: &[VmOp]) -> Vec<VmOp> {
+    if instructions.is_empty() {
+        return Vec::new();
+    }
+    let linear_cow: std::borrow::Cow<'_, [VmOp]> = if instructions
+        .iter()
+        .any(|op| matches!(op, VmOp::RepeatBlock { .. }))
+    {
+        match unroll_repeat_blocks_bounded(instructions) {
+            Some(unrolled) => std::borrow::Cow::Owned(unrolled),
+            None => return Vec::new(),
+        }
+    } else {
+        std::borrow::Cow::Borrowed(instructions)
+    };
+
     let mut live_mask: u16 = (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14);
-    let mut kept_rev = Vec::with_capacity(instructions.len());
-    for op in instructions.iter().rev() {
+    let mut kept_rev = Vec::with_capacity(linear_cow.len());
+    for op in linear_cow.iter().rev() {
         let (dst_opt, reads) = op_dst_and_reads(op);
         if let Some(dst) = dst_opt {
             if (dst as usize) >= NUM_VM_REGISTERS || (live_mask & (1u16 << dst)) == 0 {

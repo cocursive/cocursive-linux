@@ -223,6 +223,18 @@ impl NodeIdentity {
             timestamp_ms,
         )
     }
+
+    /// Signs a canonical shard manifest payload offline using this Ed25519 identity.
+    pub fn sign_shard_manifest(
+        &self,
+        source_gguf: &str,
+        shards: &[(String, u64, String)],
+    ) -> Result<String, String> {
+        let msg = canonical_shard_manifest_message(source_gguf, shards);
+        let sig = sign_ed25519_detached_hex(&self.pkcs8_hex, &msg)?;
+        verify_ed25519_detached_hex(&self.public_key_hex, &msg, &sig)?;
+        Ok(sig)
+    }
 }
 
 /// Canonical signing payload for a model shard manifest (`source_gguf` + sorted `(filename, byte_size, blake3)`).

@@ -1007,10 +1007,76 @@ pub fn run_cli_from_args(args: &[String], custom_home: Option<&Path>) -> i32 {
                     );
                     EXIT_OK
                 }
+                "sign-manifest" => {
+                    let Some(key_str) = flag_val(sub_args, "--key") else {
+                        return emit_cli_error(
+                            json_mode,
+                            EXIT_USAGE,
+                            "missing --key <ed25519_key_file> for `cocursive models sign-manifest`",
+                        );
+                    };
+                    let manifest_path = flag_val(sub_args, "--manifest-file")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| model_shards_dir.join("manifest.json"));
+                    let ident = match NodeIdentity::load_or_create(Path::new(key_str)) {
+                        Ok(id) => id,
+                        Err(e) => return emit_cli_error(json_mode, EXIT_SECURITY, &e),
+                    };
+                    let raw = match std::fs::read_to_string(&manifest_path) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return emit_cli_error(
+                                json_mode,
+                                EXIT_USAGE,
+                                &format!("failed reading {}: {e}", manifest_path.display()),
+                            )
+                        }
+                    };
+                    let parsed: linux_mesh_client::protocol::ShardManifestWire =
+                        match serde_json::from_str(&raw) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                return emit_cli_error(
+                                    json_mode,
+                                    EXIT_USAGE,
+                                    &format!("invalid manifest JSON: {e}"),
+                                )
+                            }
+                        };
+                    let tuples: Vec<(String, u64, String)> = parsed
+                        .shards
+                        .iter()
+                        .map(|s| (s.filename.clone(), s.byte_size, s.blake3.clone()))
+                        .collect();
+                    let sig = match ident.sign_shard_manifest(&parsed.source_gguf, &tuples) {
+                        Ok(s) => s,
+                        Err(e) => return emit_cli_error(json_mode, EXIT_SECURITY, &e),
+                    };
+                    let out = serde_json::json!({
+                        "ok": true,
+                        "source_gguf": parsed.source_gguf,
+                        "shards_count": tuples.len(),
+                        "public_key_hex": ident.public_key_hex,
+                        "fingerprint": ident.fingerprint,
+                        "ed25519_signature": sig,
+                    });
+                    print_out(
+                        json_mode,
+                        &out,
+                        &format!(
+                            "Signed {} ({} shards)\nPublic Key: {}\nEd25519 Signature: {}",
+                            parsed.source_gguf,
+                            tuples.len(),
+                            ident.public_key_hex,
+                            sig
+                        ),
+                    );
+                    EXIT_OK
+                }
                 other => emit_cli_error(
                     json_mode,
                     EXIT_USAGE,
-                    &format!("unknown models action '{other}' (expected list, sync, verify, or clean)"),
+                    &format!("unknown models action '{other}' (expected list, sync, verify, clean, or sign-manifest)"),
                 ),
             }
         }
@@ -2401,5 +2467,95 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_home);
+    }
+
+    #[test]
+    fn v062_redteam_overflow_284b_shard_repeatblock_dce_manifest_pin_and_systemd_tmpfs() {
+        use linux_compute_engine::policy_tournament::{
+            dce_behavioral_fingerprint_u64, prune_dead_vm_instructions, VmOp,
+        };
+        use linux_compute_engine::qwen_mt::{
+            PartitionedLmHead, QwenEmbeddings, QwenLayerWeights, DEFAULT_SPLIT_FWHT_BETA,
+        };
+        use linux_mesh_client::protocol::OFFICIAL_COCURSIVE_MANIFEST_PUBKEY_HEX;
+
+        // 1. Verify memoryless orthonormal Dyadic FWHT default (`beta = 0.0`) on distinct-token LLM split cuts
+        assert!(DEFAULT_SPLIT_FWHT_BETA.abs() < 1e-7);
+
+        // 2. Red-Team PoC: 284-byte `layer_00.bin` with `in_dim = 2^31, out_dim = 2^31, len = 0`
+        //    (`row_stride * out_dim == 2^64 == 0 mod 2^64`) MUST fail closed without capacity-overflow panic!
+        let mut crafted_284 = vec![0u8; 44 + 12 * 20];
+        crafted_284[0..8].copy_from_slice(b"AMESHLYR");
+        crafted_284[12..16].copy_from_slice(&896u32.to_le_bytes()); // hidden_size
+        crafted_284[16..20].copy_from_slice(&4864u32.to_le_bytes()); // intermediate_size
+        crafted_284[20..24].copy_from_slice(&14u32.to_le_bytes()); // num_q_heads
+        crafted_284[24..28].copy_from_slice(&2u32.to_le_bytes()); // num_kv_heads
+        crafted_284[28..32].copy_from_slice(&64u32.to_le_bytes()); // head_dim
+        crafted_284[32..36].copy_from_slice(&1e-6f32.to_le_bytes());
+        crafted_284[36..40].copy_from_slice(&1_000_000.0f32.to_le_bytes());
+        crafted_284[40..44].copy_from_slice(&12u32.to_le_bytes());
+        for idx in 0..12usize {
+            let base = 44 + idx * 20;
+            crafted_284[base..base + 4].copy_from_slice(&0u32.to_le_bytes()); // F32
+            crafted_284[base + 4..base + 8].copy_from_slice(&(1u32 << 31).to_le_bytes());
+            crafted_284[base + 8..base + 12].copy_from_slice(&(1u32 << 31).to_le_bytes());
+            crafted_284[base + 12..base + 16].copy_from_slice(&284u32.to_le_bytes());
+            crafted_284[base + 16..base + 20].copy_from_slice(&0u32.to_le_bytes());
+        }
+        assert!(
+            QwenLayerWeights::from_shard_bytes(crafted_284).is_err(),
+            "284-byte 64-bit integer overflow PoC shard MUST return Err without panicking"
+        );
+
+        let mut bad_emb = vec![0u8; 24];
+        bad_emb[0..8].copy_from_slice(b"AMESHEMB");
+        bad_emb[8..12].copy_from_slice(&(1u32 << 31).to_le_bytes());
+        bad_emb[12..16].copy_from_slice(&(1u32 << 30).to_le_bytes());
+        bad_emb[16..20].copy_from_slice(&0u32.to_le_bytes()); // F32 (4 B) -> overflow to 0
+        bad_emb[20..24].copy_from_slice(&0u32.to_le_bytes());
+        assert!(QwenEmbeddings::from_shard_bytes(bad_emb).is_err());
+
+        let mut bad_lm = vec![0u8; 40];
+        bad_lm[0..8].copy_from_slice(b"AMESHLMH");
+        bad_lm[16..20].copy_from_slice(&0u32.to_le_bytes());
+        bad_lm[20..24].copy_from_slice(&(1u32 << 31).to_le_bytes());
+        bad_lm[24..28].copy_from_slice(&(1u32 << 30).to_le_bytes());
+        assert!(PartitionedLmHead::from_shard_bytes(bad_lm).is_err());
+
+        // 3. Red-Team RepeatBlock DCE Bypass: `RepeatBlock { span: 0, count: 0 }` + 49 dead `r14` overwrites
+        //    MUST collapse to identical pruned bytecode and identical behavioral fingerprint!
+        let clean_g0 = PolicyProgram::baseline_g0();
+        let mut bloated = clean_g0.clone();
+        bloated
+            .instructions
+            .insert(0, VmOp::RepeatBlock { span: 0, count: 0 });
+        for i in 0..49 {
+            bloated.instructions.insert(
+                1,
+                VmOp::LoadConst {
+                    dst: 14,
+                    val: 0.901 + (i as f32) * 0.001,
+                },
+            );
+        }
+        let pruned_clean = prune_dead_vm_instructions(&clean_g0.instructions);
+        let pruned_bloated = prune_dead_vm_instructions(&bloated.instructions);
+        assert_eq!(pruned_clean, pruned_bloated);
+        assert_eq!(
+            dce_behavioral_fingerprint_u64(&clean_g0, RegimeCell::TranscontinentalMobile),
+            dce_behavioral_fingerprint_u64(&bloated, RegimeCell::TranscontinentalMobile)
+        );
+
+        // 4. Hardened `systemd --user` unit MUST enforce `ProtectHome=tmpfs` + `BindPaths=`
+        let test_paths = NodePaths::resolve(Some(Path::new("/home/alice/cc_home")));
+        let unit = generate_hardened_systemd_user_unit(
+            Path::new("/home/alice/.local/bin/cocursive"),
+            &test_paths,
+            "--headless",
+        );
+        assert!(unit.contains("ProtectHome=tmpfs"));
+        assert!(unit.contains("BindPaths="));
+        assert!(unit.contains("BindReadOnlyPaths=\"/home/alice/.local/bin/cocursive\""));
+        assert_eq!(OFFICIAL_COCURSIVE_MANIFEST_PUBKEY_HEX.len(), 64);
     }
 }

@@ -36,15 +36,23 @@ pub fn generate_hardened_systemd_user_unit(
          RestartSec=8\n\
          Environment=NO_COLOR=1\n\
          \n\
-         # Zero-Trust OS Sandboxing (100% Rootless)\n\
+         # Zero-Trust OS Sandboxing (100% Rootless — Home tmpfs isolation hides ~/.ssh, ~/.aws, ~/.gnupg)\n\
          NoNewPrivileges=yes\n\
          PrivateTmp=yes\n\
+         PrivateDevices=yes\n\
          ProtectSystem=strict\n\
+         ProtectHome=tmpfs\n\
+         BindPaths=\"{cfg_dir}\" \"{data_dir}\"\n\
+         BindReadOnlyPaths=\"{bin}\"\n\
          ProtectControlGroups=yes\n\
          ProtectKernelTunables=yes\n\
          ProtectKernelModules=yes\n\
+         ProtectHostname=yes\n\
+         ProtectClock=yes\n\
+         RestrictRealtime=yes\n\
          RestrictSUIDSGID=yes\n\
          LockPersonality=yes\n\
+         SystemCallArchitectures=native\n\
          ReadWritePaths=\"{cfg_dir}\" \"{data_dir}\"\n\
          \n\
          [Install]\n\

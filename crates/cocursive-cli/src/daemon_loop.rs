@@ -71,8 +71,12 @@ fn push_bounded(vec: &mut Vec<f32>, val: f32, cap: usize) {
     vec.push(if val.is_finite() { val } else { 0.0 });
 }
 
-fn derive_cycle_seed(node_id: &str, pubkey_fp: &str, cycle: u64) -> u64 {
-    let mut h = DETERMINISTIC_SEED ^ cycle.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+fn derive_cycle_seed(node_id: &str, pubkey_fp: &str, cycle: u64, deterministic_test: bool) -> u64 {
+    let base = DETERMINISTIC_SEED ^ cycle.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    if deterministic_test {
+        return if base == 0 { DETERMINISTIC_SEED } else { base };
+    }
+    let mut h = base;
     for b in node_id.bytes().chain(pubkey_fp.bytes()) {
         h ^= b as u64;
         h = h.wrapping_mul(0x0100_0000_01B3);
@@ -944,6 +948,7 @@ pub fn run_node_daemon(
                                 &node_peer_id,
                                 &identity.fingerprint,
                                 cycle_idx,
+                                opts.fast_test_pacing_ms.is_some(),
                             ),
                         };
                         match run_parallel_policy_tournament(

@@ -33,7 +33,45 @@ pub struct SelfTestReport {
     pub secret_scrubber_blocked: bool,
 }
 
-/// Runs a deterministic end-to-end Zero-Trust loopback self-test exercising:
+fn read_complete_http_request(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
+    let mut acc = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 8192];
+    let mut header_end_opt: Option<usize> = None;
+    let mut expected_body_len = 0usize;
+
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                acc.extend_from_slice(&chunk[..n]);
+                if header_end_opt.is_none() {
+                    if let Some(pos) = acc.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr_end = pos + 4;
+                        header_end_opt = Some(hdr_end);
+                        let hdr_str = String::from_utf8_lossy(&acc[..pos]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    expected_body_len = v.trim().parse::<usize>().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(hdr_end) = header_end_opt {
+                    if acc.len() >= hdr_end.saturating_add(expected_body_len) {
+                        return Some(acc);
+                    }
+                }
+                if acc.len() > 262_144 {
+                    return None;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    header_end_opt.map(|_| acc)
+}
 /// 1. Ed25519 node identity + `0600` credential pairing (`POST /api/miner/pair/claim`);
 /// 2. WebSocket `/ws/signal` 101 Switching Protocols + FWHT quorum proof;
 /// 3. Hybrid daemon cycles: Split-Challenge (`+0.05 Ŧ`) + 4-thread Policy VM Tournament (`+0.30 Ŧ`);
@@ -88,12 +126,10 @@ pub fn run_full_zero_trust_self_test() -> Result<SelfTestReport, String> {
             let _ = stream.set_nonblocking(false);
             let _ = stream.set_read_timeout(Some(Duration::from_millis(2_000)));
 
-            let mut buf = [0u8; 32_768];
-            let Ok(n) = stream.read(&mut buf) else { continue };
-            if n == 0 {
+            let Some(raw_bytes) = read_complete_http_request(&mut stream) else {
                 continue;
-            }
-            let req = String::from_utf8_lossy(&buf[..n]);
+            };
+            let req = String::from_utf8_lossy(&raw_bytes);
             let first = req.lines().next().unwrap_or("");
 
             if first.starts_with("GET /ws/signal") {
@@ -114,12 +150,17 @@ pub fn run_full_zero_trust_self_test() -> Result<SelfTestReport, String> {
                 );
                 let _ = stream.write_all(resp_101.as_bytes());
                 let _ = stream.flush();
-                // Read the masked Register frame containing compute_proof + capabilities
+                // Read the masked Register frame across possible TCP segments
+                let mut ws_total = 0usize;
                 let mut ws_buf = [0u8; 4096];
-                if let Ok(wn) = stream.read(&mut ws_buf) {
-                    if wn > 64 {
-                        ws_srv.store(true, Ordering::SeqCst);
+                while ws_total <= 64 {
+                    match stream.read(&mut ws_buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(wn) => ws_total += wn,
                     }
+                }
+                if ws_total > 64 {
+                    ws_srv.store(true, Ordering::SeqCst);
                 }
                 // Stream several unmasked server MetronomePulse frames + an RFC-6455 Ping("ping-42")
                 for ep_num in 1..=6u64 {

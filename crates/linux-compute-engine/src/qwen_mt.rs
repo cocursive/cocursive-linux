@@ -28,6 +28,11 @@ const SHARD_LAYER_MAGIC: &[u8; 8] = b"AMESHLYR";
 const SHARD_LMHEAD_MAGIC: &[u8; 8] = b"AMESHLMH";
 const MAX_DYNAMIC_MODEL_LAYERS: usize = 256;
 const MAX_DYNAMIC_LMHEAD_PARTS: usize = 64;
+const MAX_SHARD_VOCAB_SIZE: usize = 524_288;
+const MAX_SHARD_HIDDEN_SIZE: usize = 16_384;
+const MAX_SHARD_INTERMEDIATE_SIZE: usize = 65_536;
+const MAX_TOKENIZER_JSON_BYTES: usize = 24 * 1024 * 1024;
+const MAX_SINGLE_SHARD_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u32)]
@@ -77,10 +82,12 @@ impl GgmlType {
 
     pub fn row_bytes(self, ne0: usize) -> Result<usize, String> {
         let blk = self.block_elements();
-        if !ne0.is_multiple_of(blk) {
-            return Err(format!("dimension {ne0} not divisible by block {blk}"));
+        if ne0 == 0 || !ne0.is_multiple_of(blk) {
+            return Err(format!("dimension {ne0} must be > 0 and divisible by block {blk}"));
         }
-        Ok((ne0 / blk) * self.block_bytes())
+        (ne0 / blk)
+            .checked_mul(self.block_bytes())
+            .ok_or_else(|| format!("row_bytes arithmetic overflow for dimension {ne0}"))
     }
 }
 
@@ -1068,11 +1075,26 @@ impl QwenEmbeddings {
         let vocab_size = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
         let hidden_size =
             u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+        if vocab_size == 0
+            || vocab_size > MAX_SHARD_VOCAB_SIZE
+            || hidden_size == 0
+            || hidden_size > MAX_SHARD_HIDDEN_SIZE
+        {
+            return Err(format!(
+                "embed_tokens.bin dimensions ({vocab_size}x{hidden_size}) exceed safety bounds"
+            ));
+        }
         let ggml_type =
             GgmlType::from_u32(u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]))?;
         let data_len = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as usize;
         let row_bytes = ggml_type.row_bytes(hidden_size)?;
-        if vocab_size * row_bytes != data_len || bytes.len() != 24 + data_len {
+        let expected_data = vocab_size
+            .checked_mul(row_bytes)
+            .ok_or_else(|| "embed_tokens.bin byte length overflow".to_string())?;
+        let expected_total = 24usize
+            .checked_add(expected_data)
+            .ok_or_else(|| "embed_tokens.bin total length overflow".to_string())?;
+        if expected_data != data_len || bytes.len() != expected_total {
             return Err("embed_tokens.bin payload length mismatch".to_string());
         }
         Ok(Self {
@@ -1139,6 +1161,21 @@ impl QwenLayerWeights {
         let num_q_heads = rd_u32(20) as usize;
         let num_kv_heads = rd_u32(24) as usize;
         let head_dim = rd_u32(28) as usize;
+        if hidden_size == 0
+            || hidden_size > MAX_SHARD_HIDDEN_SIZE
+            || intermediate_size == 0
+            || intermediate_size > MAX_SHARD_INTERMEDIATE_SIZE
+            || num_q_heads == 0
+            || num_kv_heads == 0
+            || num_kv_heads > num_q_heads
+            || head_dim == 0
+            || head_dim > 1024
+            || num_q_heads.checked_mul(head_dim) != Some(hidden_size)
+        {
+            return Err(format!(
+                "layer_{layer_index:02}.bin geometry ({hidden_size}/{intermediate_size}/{num_q_heads}q/{num_kv_heads}kv/{head_dim}hd) failed safety bounds"
+            ));
+        }
         let rms_norm_eps = rd_f32(32);
         let rope_theta = rd_f32(36);
         if rd_u32(40) != 12 {
@@ -1161,8 +1198,23 @@ impl QwenLayerWeights {
             let out_dim = rd_u32(base + 8) as usize;
             let offset = rd_u32(base + 12) as usize;
             let len = rd_u32(base + 16) as usize;
+            if in_dim == 0
+                || in_dim > MAX_SHARD_INTERMEDIATE_SIZE
+                || out_dim == 0
+                || out_dim > MAX_SHARD_INTERMEDIATE_SIZE
+            {
+                return Err(format!(
+                    "tensor {idx} dimensions ({in_dim}x{out_dim}) out of bounds in layer_{layer_index:02}.bin"
+                ));
+            }
             let row_stride = ggml_type.row_bytes(in_dim)?;
-            if row_stride * out_dim != len || offset + len > bytes.len() {
+            let expected_len = row_stride.checked_mul(out_dim).ok_or_else(|| {
+                format!("tensor {idx} byte size overflow in layer_{layer_index:02}.bin")
+            })?;
+            let end_offset = offset.checked_add(len).ok_or_else(|| {
+                format!("tensor {idx} offset overflow in layer_{layer_index:02}.bin")
+            })?;
+            if expected_len != len || offset < min_hdr || end_offset > bytes.len() {
                 return Err(format!("malformed tensor {idx} in layer_{layer_index:02}.bin"));
             }
             *slot = TensorSliceDesc {
@@ -1175,17 +1227,22 @@ impl QwenLayerWeights {
             };
         }
 
-        let decode_1d = |d: &TensorSliceDesc| -> Vec<f32> {
-            let mut v = vec![0.0f32; d.in_dim * d.out_dim];
+        let decode_1d = |d: &TensorSliceDesc| -> Result<Vec<f32>, String> {
+            let elem_cnt = d
+                .in_dim
+                .checked_mul(d.out_dim)
+                .filter(|&n| n > 0 && n <= MAX_SHARD_INTERMEDIATE_SIZE)
+                .ok_or_else(|| "1D layer vector exceeds safety bounds".to_string())?;
+            let mut v = vec![0.0f32; elem_cnt];
             dequantize_row(d.ggml_type, &bytes[d.offset..d.offset + d.len], &mut v);
-            v
+            Ok(v)
         };
 
-        let attn_norm = decode_1d(&descs[0]);
-        let attn_q_bias = Arc::new(decode_1d(&descs[2]));
-        let attn_k_bias = Arc::new(decode_1d(&descs[4]));
-        let attn_v_bias = Arc::new(decode_1d(&descs[6]));
-        let ffn_norm = decode_1d(&descs[8]);
+        let attn_norm = decode_1d(&descs[0])?;
+        let attn_q_bias = Arc::new(decode_1d(&descs[2])?);
+        let attn_k_bias = Arc::new(decode_1d(&descs[4])?);
+        let attn_v_bias = Arc::new(decode_1d(&descs[6])?);
+        let ffn_norm = decode_1d(&descs[8])?;
 
         let half = head_dim / 2;
         let rope_inv_freq = (0..half)
@@ -1242,13 +1299,29 @@ impl PartitionedLmHead {
         let vocab_start = rd_u32(16) as usize;
         let vocab_end = rd_u32(20) as usize;
         let hidden_size = rd_u32(24) as usize;
+        if vocab_end <= vocab_start
+            || vocab_end > MAX_SHARD_VOCAB_SIZE
+            || hidden_size == 0
+            || hidden_size > MAX_SHARD_HIDDEN_SIZE
+        {
+            return Err("norm_lm_head_part.bin dimensions exceed safety bounds".to_string());
+        }
         let rms_norm_eps = f32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
         let ggml_type = GgmlType::from_u32(rd_u32(32))?;
         let slice_len = rd_u32(36) as usize;
-        let norm_bytes = hidden_size * 4;
-        let rows = vocab_end.saturating_sub(vocab_start);
+        let norm_bytes = hidden_size
+            .checked_mul(4)
+            .ok_or_else(|| "norm_lm_head_part.bin norm_bytes overflow".to_string())?;
+        let rows = vocab_end - vocab_start;
         let row_stride = ggml_type.row_bytes(hidden_size)?;
-        if row_stride * rows != slice_len || bytes.len() != 40 + norm_bytes + slice_len {
+        let expected_slice = row_stride
+            .checked_mul(rows)
+            .ok_or_else(|| "norm_lm_head_part.bin slice_len overflow".to_string())?;
+        let expected_total = 40usize
+            .checked_add(norm_bytes)
+            .and_then(|n| n.checked_add(slice_len))
+            .ok_or_else(|| "norm_lm_head_part.bin total byte overflow".to_string())?;
+        if expected_slice != slice_len || bytes.len() != expected_total {
             return Err("norm_lm_head_part.bin payload mismatch".to_string());
         }
         let mut output_norm = vec![0.0f32; hidden_size];
@@ -1335,8 +1408,23 @@ pub struct QwenBpeTokenizer {
 
 impl QwenBpeTokenizer {
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.is_empty() || bytes.len() > MAX_TOKENIZER_JSON_BYTES {
+            return Err(format!(
+                "tokenizer.json byte size ({}) exceeds safety cap ({MAX_TOKENIZER_JSON_BYTES} B)",
+                bytes.len()
+            ));
+        }
         let raw: RawTokenizerJson = serde_json::from_slice(bytes)
             .map_err(|e| format!("failed parsing tokenizer.json: {e}"))?;
+        if raw.tokens.is_empty() || raw.tokens.len() > MAX_SHARD_VOCAB_SIZE {
+            return Err(format!(
+                "tokenizer.json vocabulary size ({}) outside valid bounds",
+                raw.tokens.len()
+            ));
+        }
+        if raw.merges.len() > MAX_SHARD_VOCAB_SIZE * 2 {
+            return Err("tokenizer.json merge table exceeds safety bounds".to_string());
+        }
         let mut byte_to_char = ['\0'; 256];
         let mut char_to_byte = HashMap::with_capacity(256);
         let mut extra = 0u32;
@@ -1544,7 +1632,9 @@ impl QwenScratchBuffers {
 pub const DEFAULT_SESSION_RING_CAP: usize = 256;
 pub const MAX_CONCURRENT_KV_SESSIONS: usize = 4;
 pub const SESSION_IDLE_TTL_SECS: u64 = 60;
-pub const DEFAULT_SPLIT_FWHT_BETA: f32 = 0.60;
+/// Distinct-token autoregressive LLM split inference defaults to memoryless orthonormal
+/// Dyadic FWHT (`beta = 0.0`) so cross-token quantization error never leaks into subsequent tokens.
+pub const DEFAULT_SPLIT_FWHT_BETA: f32 = 0.0;
 const LOCAL_CLI_SESSION_ID: &str = "__local_cli__";
 
 /// Layer-range loading policy (`--layers auto | 0..24 | 6..18`).
@@ -1734,6 +1824,14 @@ fn read_and_verify_shard_file(
     manifest_hashes: &HashMap<String, (u64, String)>,
 ) -> Result<Vec<u8>, String> {
     let path = shards_dir.join(filename);
+    let file_len = fs::metadata(&path)
+        .map_err(|e| format!("stat {filename}: {e}"))?
+        .len();
+    if file_len == 0 || file_len > MAX_SINGLE_SHARD_FILE_BYTES {
+        return Err(format!(
+            "shard {filename} size ({file_len} B) outside safety bounds (1..={MAX_SINGLE_SHARD_FILE_BYTES} B)"
+        ));
+    }
     let bytes = fs::read(&path).map_err(|e| format!("read {filename}: {e}"))?;
     if let Some((exp_len, exp_b3)) = manifest_hashes.get(filename) {
         if (bytes.len() as u64) != *exp_len {

@@ -1,4 +1,4 @@
-# CoCursive / AetherMesh Linux Node (`v0.6.1`)
+# CoCursive / AetherMesh Linux Node (`v0.6.2`)
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
 [![Targets](https://img.shields.io/badge/Linux-x86__64%20%7C%20aarch64%20(static%20musl)-FCC624.svg)](.github/workflows/build-and-verify.yml)
@@ -19,10 +19,10 @@ When you start `cocursive start` (interactively or under rootless `systemd --use
    - Spawns **`N` user-controlled worker threads** (`std::thread::scope`) to evaluate an evolutionary tournament of candidate transport policies against the **8-trial, 4-hop Sign-Coherent FWHT Anchor Guard (`cosine >= 0.965`, `<= 150` VM steps)** in parallel.
    - Submits **only the single best tournament winner** per 5.4-second window — zero HTTP spam on the coordinator, while scaling your probability of winning **`+0.250000 Ŧ` Discovery Bonuses** proportionally with your CPU core count!
 2. **Cryptographic FWHT Split-Layer Verification (`/api/miner/split-*` & `/ws/signal`)**:
-   - Executes real layer residual activation steps + Radix-4 dyadic 4/6/8-bit FWHT compression (`3,584 B -> 568 B`, `6.31x` bandwidth reduction) and registers on `/ws/signal` as an active verified Linux quorum anchor.
-3. **Resumable BLAKE3-Verified Multi-Model GGUF Shard Sync & Adaptive 4/6/8-Bit Split Inference (`cocursive models` / `infer-local`)**:
-   - Downloads allowlisted `Qwen2.5-Coder` (`0.5B` / `1.5B` / `3B`) shards via resumable HTTP `206 Range` streams (`64 KiB` RAM chunks) and verifies every single shard's **256-bit BLAKE3 digest** (plus optional offline `Ed25519` manifest signature) *before* committing `.part` files to disk.
-   - Executes multi-threaded quantized `Q4_K`/`Q6_K`/`Q8_0` matrix-vector projections across your configured CPU threads with live Policy-VM-governed `4/6/8`-bit FWHT stage compression and dynamic error-feedback `beta`, protected by a local **Client-Side Secret Scrubber**.
+   - Executes real layer residual activation steps + Radix-4 dyadic 4/6/8-bit FWHT compression (`568 B` @ 4-bit: `3.15x` vs `FP16`, `6.31x` vs `FP32`) and registers on `/ws/signal` as an active verified Linux quorum anchor.
+3. **Resumable BLAKE3 + Offline-Ed25519-Verified Multi-Model GGUF Shard Sync & Adaptive 4/6/8-Bit Split Inference (`cocursive models` / `infer-local`)**:
+   - Downloads allowlisted `Qwen2.5-Coder` (`0.5B` / `1.5B` / `3B`) shards via resumable HTTP `206 Range` streams (`64 KiB` RAM chunks, hard-capped per shard and per manifest) and verifies both the **offline-pinned `Ed25519` manifest signature** (on `cocursive.com`) and every single shard's **256-bit BLAKE3 digest** *before* committing `.part` files to disk.
+   - Executes multi-threaded quantized `Q4_K`/`Q6_K`/`Q8_0` matrix-vector projections across your configured CPU threads with live Policy-VM-governed `4/6/8`-bit orthonormal Dyadic FWHT stage compression, protected by checked dimension bounds and a local **Client-Side Secret Scrubber**.
 4. **Hardware, Cgroups v2 & Thermal Supervision (`crates/linux-hardware-guard`)**:
    - Automatically detects physical P-cores vs E-cores, avoids unnecessary SMT/HyperThreading contention in `balanced`/`performance` profiles, honors Docker/LXC **cgroup v2** (`cpu.max` & `memory.max`) quotas, enforces `--cpu-limit <10..100>%` duty-cycle caps, and pauses automatically if CPU package temperature reaches `--max-temp-c`.
 

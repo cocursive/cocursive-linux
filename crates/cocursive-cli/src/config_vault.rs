@@ -15,7 +15,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_LINUX_VERSION_CODE: u32 = 13;
+pub const CURRENT_LINUX_VERSION_CODE: u32 = 14;
 pub const CURRENT_LINUX_VERSION_NAME: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_SERVER_URL: &str = "https://cocursive.com";
 pub const DEFAULT_MODEL_ID: &str = "qwen2.5-coder-0.5b";

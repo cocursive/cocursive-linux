@@ -25,6 +25,13 @@ use std::path::Path;
 
 pub const COMPUTE_TOKEN_SYMBOL: &str = "\u{0166}";
 pub const MICRO_TOKENS_PER_UNIT: i64 = 1_000_000;
+/// Offline-pinned Ed25519 release manifest public key (`ed25519:4e5111ff2985ef56`) enforced automatically
+/// on `cocursive.com` shard manifests so even a compromised web frontend cannot push unsigned shards.
+pub const OFFICIAL_COCURSIVE_MANIFEST_PUBKEY_HEX: &str =
+    "243628b31b94f63edf9b5f00c612acef440c56cee35525cb1615e9be2acc8d75";
+pub const MAX_MANIFEST_SHARD_COUNT: usize = 128;
+pub const MAX_SINGLE_SHARD_WIRE_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_TOTAL_MANIFEST_WIRE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 pub fn format_micro_tokens(micro: i64) -> String {
     let neg = micro < 0;
@@ -557,11 +564,15 @@ impl LinuxMeshClient {
         let clean_tok = worker_token
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
+        let host_low = endpoint.host.to_ascii_lowercase();
+        let default_pinned_key = (host_low == "cocursive.com"
+            || host_low.ends_with(".cocursive.com"))
+        .then(|| OFFICIAL_COCURSIVE_MANIFEST_PUBKEY_HEX.to_string());
         Ok(Self {
             endpoint,
             keepalive_conn: None,
             worker_token: clean_tok,
-            trusted_manifest_pubkey_hex: None,
+            trusted_manifest_pubkey_hex: default_pinned_key,
             timeout_ms: DEFAULT_HTTP_TIMEOUT_MS,
             ewma_rtt_ms: 28.0,
             ewma_jitter_ms: 4.5,
@@ -888,6 +899,15 @@ impl LinuxMeshClient {
             manifest.model_id = Some(canon.to_string());
         }
 
+        if manifest.shards.is_empty() || manifest.shards.len() > MAX_MANIFEST_SHARD_COUNT {
+            return Err(format!(
+                "manifest rejected: shard count ({}) outside safety bounds (1..={MAX_MANIFEST_SHARD_COUNT})",
+                manifest.shards.len()
+            ));
+        }
+
+        let mut total_manifest_bytes = 0u64;
+        let mut seen_names = std::collections::BTreeSet::new();
         for s in &manifest.shards {
             if !is_safe_shard_filename(&s.filename) {
                 return Err(format!(
@@ -895,6 +915,26 @@ impl LinuxMeshClient {
                     s.filename
                 ));
             }
+            if !seen_names.insert(s.filename.clone()) {
+                return Err(format!(
+                    "manifest rejected: duplicate shard filename '{}'",
+                    s.filename
+                ));
+            }
+            if s.byte_size == 0 || s.byte_size > MAX_SINGLE_SHARD_WIRE_BYTES {
+                return Err(format!(
+                    "manifest rejected: shard '{}' byte_size ({}) outside safety bounds (1..={MAX_SINGLE_SHARD_WIRE_BYTES})",
+                    s.filename, s.byte_size
+                ));
+            }
+            total_manifest_bytes = total_manifest_bytes
+                .checked_add(s.byte_size)
+                .filter(|&tot| tot <= MAX_TOTAL_MANIFEST_WIRE_BYTES)
+                .ok_or_else(|| {
+                    format!(
+                        "manifest rejected: aggregate shard bytes exceed {MAX_TOTAL_MANIFEST_WIRE_BYTES} B disk safety cap"
+                    )
+                })?;
             if validate_64_hex_digest(&s.blake3).is_none() {
                 return Err(format!(
                     "manifest rejected: invalid 64-hex BLAKE3 digest on '{}'",
@@ -941,6 +981,12 @@ impl LinuxMeshClient {
         let canon = normalize_allowlisted_model_id(model_id)?;
         if !is_safe_shard_filename(&entry.filename) {
             return Err(format!("refusing invalid shard filename '{}'", entry.filename));
+        }
+        if entry.byte_size == 0 || entry.byte_size > MAX_SINGLE_SHARD_WIRE_BYTES {
+            return Err(format!(
+                "refusing shard '{}' with byte_size ({}) outside safety cap ({MAX_SINGLE_SHARD_WIRE_BYTES} B)",
+                entry.filename, entry.byte_size
+            ));
         }
         let expected_hash = entry.blake3.trim().to_ascii_lowercase();
         fs::create_dir_all(shards_dir)
