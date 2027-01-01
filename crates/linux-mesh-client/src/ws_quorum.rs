@@ -7,14 +7,31 @@ use crate::http_tls::{
 };
 use linux_compute_engine::fwht_split::build_ws_quorum_compute_proof_hex;
 use linux_crypto_trust::blake3_pure::constant_time_eq;
+use linux_crypto_trust::ed25519_trust::SignedHopCommitment;
 use ring::digest::{digest, SHA1_FOR_LEGACY_USE_ONLY};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::io::{ErrorKind, Read, Write};
+use std::time::Duration;
 
 pub const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
 pub const MAX_WS_INBOUND_BUFFER_BYTES: usize = 256 * 1024;
 const RFC6455_WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// Platform-agnostic capability advertisement for `"native_split_infer"` workers
+/// (Linux 24/7 servers, workstations, and future macOS Apple Silicon / docked Android NDK nodes).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NativeSplitCapabilityConfig {
+    pub model_id: String,
+    pub total_model_layers: usize,
+    pub hosted_layer_start: usize,
+    pub hosted_layer_end: usize,
+    pub has_embeddings: bool,
+    pub has_lm_head: bool,
+    pub power_tier: String,
+    pub active_threads: usize,
+    pub max_context_tokens: usize,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -29,6 +46,82 @@ pub enum WsSignalEnvelope {
         compute_active: bool,
         compute_proof: String,
         capabilities: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_model_layers: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hosted_layer_start: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hosted_layer_end: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        has_embeddings: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        has_lm_head: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        power_tier: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_threads: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_context_tokens: Option<usize>,
+    },
+    InferReady {
+        peer_id: String,
+        region: String,
+        model_id: String,
+        total_model_layers: usize,
+        hosted_layer_start: usize,
+        hosted_layer_end: usize,
+        has_embeddings: bool,
+        has_lm_head: bool,
+        power_tier: String,
+        compute_ms_per_layer: f32,
+        active_threads: usize,
+        max_context_tokens: usize,
+        capabilities: Vec<String>,
+    },
+    InferStageRequest {
+        stage_req_id: String,
+        request_id: String,
+        model_id: String,
+        layer_start: usize,
+        layer_end: usize,
+        total_model_layers: usize,
+        start_pos: usize,
+        batch_len: usize,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        token_ids: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fwht_packets_hex: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        packet_wire_len: Option<usize>,
+        output_mode: String,
+        #[serde(default)]
+        temperature: f32,
+        #[serde(default)]
+        sample_seed: u64,
+    },
+    InferStageResponse {
+        stage_req_id: String,
+        request_id: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fwht_packets_hex: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        packet_wire_len: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sampled_token_id: Option<u32>,
+        #[serde(default)]
+        is_eos: bool,
+        #[serde(default)]
+        elapsed_ms: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hop_commitment: Option<SignedHopCommitment>,
+    },
+    InferSessionRelease {
+        request_id: String,
     },
     PeerRoster {
         peers: Vec<String>,
@@ -88,9 +181,9 @@ pub fn compute_ws_accept_header(ws_key: &str) -> String {
 }
 
 /// Active RFC-6455 WebSocket session connected to `/ws/signal` as a verified Linux compute peer.
-/// Advertises `capabilities: ["pouc_forge", "linux_native"]` (without `"webrtc_split"`) so browser
-/// WebRTC DataChannel peers never blackhole SDP/ICE traffic into a non-WebRTC Linux daemon, while
-/// continuously draining `MetronomePulse` frames so `SO_RCVBUF` never fills up.
+/// Attaches `Authorization: Bearer <worker_token>` ONLY on the TLS/loopback HTTP upgrade header
+/// (never inside WS JSON frames), advertises `"native_split_infer"` when verified model shards are
+/// loaded in RAM (never `"webrtc_split"`), and services unicast `InferStageRequest` frames.
 pub struct LinuxQuorumWsSession {
     stream: TransportStream,
     leftover: Vec<u8>,
@@ -110,6 +203,39 @@ impl LinuxQuorumWsSession {
         compute_ms_per_layer: f32,
         upload_mbps: f32,
     ) -> Result<Self, String> {
+        Self::connect_and_register_authenticated(
+            ep,
+            None,
+            peer_id,
+            region,
+            intra_rtt_ms,
+            safe_worker_ram_mb,
+            compute_ms_per_layer,
+            upload_mbps,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_and_register_authenticated(
+        ep: &ParsedEndpoint,
+        worker_token: Option<&str>,
+        peer_id: &str,
+        region: &str,
+        intra_rtt_ms: f32,
+        safe_worker_ram_mb: u32,
+        compute_ms_per_layer: f32,
+        upload_mbps: f32,
+        native_infer: Option<&NativeSplitCapabilityConfig>,
+    ) -> Result<Self, String> {
+        let clean_tok = worker_token.map(str::trim).filter(|s| !s.is_empty());
+        if clean_tok.is_some() && !ep.is_tls && !ep.is_loopback {
+            return Err(
+                "Zero-Trust guard refused to transmit Bearer token on non-TLS WebSocket upgrade"
+                    .to_string(),
+            );
+        }
+
         let mut stream = open_transport_stream(ep, 6_000)?;
         let rng = SystemRandom::new();
         let mut key_raw = [0u8; 16];
@@ -121,9 +247,17 @@ impl LinuxQuorumWsSession {
         let ws_path = format!("{}/ws/signal", ep.base_path);
         let ua = runtime_linux_user_agent();
 
-        let handshake = format!(
-            "GET {ws_path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: {ua}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        let mut handshake = format!(
+            "GET {ws_path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: {ua}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n"
         );
+        if let Some(tok) = clean_tok {
+            if tok.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+                return Err("malformed control character in worker token".to_string());
+            }
+            handshake.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+        }
+        handshake.push_str("\r\n");
+
         stream
             .write_all(handshake.as_bytes())
             .and_then(|_| stream.flush())
@@ -154,22 +288,68 @@ impl LinuxQuorumWsSession {
             frames_drained: 0,
         };
 
-        let (proof_hex, _cos) = build_ws_quorum_compute_proof_hex(peer_id);
+        sess.send_register_update(
+            region,
+            intra_rtt_ms,
+            safe_worker_ram_mb,
+            compute_ms_per_layer,
+            upload_mbps,
+            true,
+            native_infer,
+        )?;
+        Ok(sess)
+    }
+
+    /// Sends an updated `Register` announcement on an active WebSocket session (used both at initial
+    /// connect and dynamically when `cocursive pause/resume` or thermal hysteresis toggles
+    /// `"native_split_infer"` readiness without dropping the TCP/TLS connection).
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_register_update(
+        &mut self,
+        region: &str,
+        intra_rtt_ms: f32,
+        safe_worker_ram_mb: u32,
+        compute_ms_per_layer: f32,
+        upload_mbps: f32,
+        compute_active: bool,
+        native_infer: Option<&NativeSplitCapabilityConfig>,
+    ) -> Result<(), String> {
+        let active_native = if compute_active { native_infer } else { None };
+        let (proof_hex, _cos) = build_ws_quorum_compute_proof_hex(&self.peer_id);
+        let mut caps = vec!["pouc_forge".to_string(), "linux_native".to_string()];
+        if active_native.is_some() {
+            caps.push("native_split_infer".to_string());
+        }
+
         let reg = WsSignalEnvelope::Register {
-            peer_id: peer_id.to_string(),
+            peer_id: self.peer_id.clone(),
             region: region.to_string(),
             intra_rtt_ms: intra_rtt_ms.clamp(1.0, 2500.0),
             safe_worker_ram_mb: safe_worker_ram_mb.clamp(64, 65_535),
             compute_ms_per_layer: compute_ms_per_layer.clamp(0.2, 500.0),
             upload_mbps: upload_mbps.clamp(1.0, 1000.0),
-            compute_active: true,
+            compute_active,
             compute_proof: proof_hex,
-            capabilities: vec!["pouc_forge".to_string(), "linux_native".to_string()],
+            capabilities: caps,
+            model_id: active_native.map(|c| c.model_id.clone()),
+            total_model_layers: active_native.map(|c| c.total_model_layers),
+            hosted_layer_start: active_native.map(|c| c.hosted_layer_start),
+            hosted_layer_end: active_native.map(|c| c.hosted_layer_end),
+            has_embeddings: active_native.map(|c| c.has_embeddings),
+            has_lm_head: active_native.map(|c| c.has_lm_head),
+            power_tier: active_native.map(|c| c.power_tier.clone()),
+            active_threads: active_native.map(|c| c.active_threads),
+            max_context_tokens: active_native.map(|c| c.max_context_tokens),
         };
         let json = serde_json::to_string(&reg)
             .map_err(|e| format!("serialize WS register failed: {e}"))?;
-        sess.send_masked_frame(0x81, json.as_bytes())?;
-        Ok(sess)
+        self.send_masked_frame(0x81, json.as_bytes())
+    }
+
+    pub fn send_envelope(&mut self, env: &WsSignalEnvelope) -> Result<(), String> {
+        let json = serde_json::to_string(env)
+            .map_err(|e| format!("serialize WS envelope failed: {e}"))?;
+        self.send_masked_text(&json)
     }
 
     pub fn send_masked_frame(&mut self, fin_and_opcode: u8, payload: &[u8]) -> Result<(), String> {
@@ -204,7 +384,6 @@ impl LinuxQuorumWsSession {
     }
 
     pub fn send_keepalive_ping(&mut self, ts_ms: u64) -> Result<(), String> {
-        self.drain_inbound_frames()?;
         let msg = WsSignalEnvelope::Ping {
             peer_id: Some(self.peer_id.clone()),
             client_ts_ms: Some(ts_ms),
@@ -213,14 +392,37 @@ impl LinuxQuorumWsSession {
         self.send_masked_text(&json)
     }
 
-    /// Non-blockingly drains all queued inbound frames from the OS TCP/TLS receive buffer (`SO_RCVBUF`),
-    /// updating `latest_server_epoch` on `MetronomePulse` and echoing masked RFC-6455 §5.5.3 `Pong`
-    /// frames with the exact `Ping` payload. Partial frames remain intact in `self.leftover`.
-    pub fn drain_inbound_frames(&mut self) -> Result<usize, String> {
+    /// Waits up to `wait_timeout` (e.g. `25 ms`) for OS socket data, waking up immediately (`< 1 ms`)
+    /// when a unicast `InferStageRequest` arrives, then drains all complete frames and returns
+    /// actionable inference envelopes (`InferStageRequest` / `InferSessionRelease`).
+    pub fn poll_inbound_envelopes(
+        &mut self,
+        wait_timeout: Option<Duration>,
+    ) -> Result<Vec<WsSignalEnvelope>, String> {
+        let mut tmp = [0u8; 8192];
+
+        if let Some(dur) = wait_timeout {
+            let _ = self.stream.set_nonblocking(false);
+            self.stream.set_timeouts(dur);
+            match self.stream.read(&mut tmp) {
+                Ok(0) => return Err("WS connection closed by remote".to_string()),
+                Ok(n) => {
+                    if self.leftover.len().saturating_add(n) > MAX_WS_INBOUND_BUFFER_BYTES {
+                        return Err("WS inbound buffer exceeded 256 KiB cap".to_string());
+                    }
+                    self.leftover.extend_from_slice(&tmp[..n]);
+                }
+                Err(ref e)
+                    if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {}
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(format!("WS timed read error: {e}")),
+            }
+            self.stream.set_timeouts(Duration::from_millis(6_000));
+        }
+
         self.stream
             .set_nonblocking(true)
             .map_err(|e| format!("WS set_nonblocking(true) failed: {e}"))?;
-        let mut tmp = [0u8; 4096];
         let read_res = loop {
             match self.stream.read(&mut tmp) {
                 Ok(0) => break Err("WS connection closed by remote".to_string()),
@@ -242,8 +444,8 @@ impl LinuxQuorumWsSession {
         let _ = self.stream.set_nonblocking(false);
         read_res?;
 
-        let mut processed = 0usize;
         let mut pending_pongs: Vec<Vec<u8>> = Vec::new();
+        let mut actionable: Vec<WsSignalEnvelope> = Vec::new();
         let mut close_received = false;
 
         loop {
@@ -271,7 +473,6 @@ impl LinuxQuorumWsSession {
             if payload_len > MAX_WS_FRAME_BYTES {
                 return Err("inbound WS frame exceeded 64 KiB cap".to_string());
             }
-            // RFC-6455 §5.5: control frames (opcode >= 0x8) MUST NOT exceed 125 bytes
             if opcode >= 0x8 && payload_len > 125 {
                 return Err("RFC-6455 violation: control frame > 125 bytes".to_string());
             }
@@ -279,7 +480,7 @@ impl LinuxQuorumWsSession {
             let mask_len = if masked { 4usize } else { 0usize };
             let total_frame_len = hdr_len + mask_len + payload_len;
             if self.leftover.len() < total_frame_len {
-                break; // Wait for remaining frame bytes on next tick without corrupting buffer
+                break;
             }
 
             let mask_key = if masked {
@@ -302,19 +503,26 @@ impl LinuxQuorumWsSession {
                 }
             }
 
-            processed += 1;
             self.frames_drained = self.frames_drained.saturating_add(1);
 
             match opcode {
                 0x1 => {
-                    if let Ok(WsSignalEnvelope::MetronomePulse {
-                        epoch,
-                        tick_interval_ms,
-                        ..
-                    }) = serde_json::from_slice::<WsSignalEnvelope>(&payload)
-                    {
-                        self.latest_server_epoch = epoch;
-                        self.latest_tick_ms = tick_interval_ms;
+                    if let Ok(env) = serde_json::from_slice::<WsSignalEnvelope>(&payload) {
+                        match env {
+                            WsSignalEnvelope::MetronomePulse {
+                                epoch,
+                                tick_interval_ms,
+                                ..
+                            } => {
+                                self.latest_server_epoch = epoch;
+                                self.latest_tick_ms = tick_interval_ms;
+                            }
+                            req @ (WsSignalEnvelope::InferStageRequest { .. }
+                            | WsSignalEnvelope::InferSessionRelease { .. }) => {
+                                actionable.push(req);
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 0x8 => {
@@ -322,7 +530,6 @@ impl LinuxQuorumWsSession {
                     break;
                 }
                 0x9 => {
-                    // RFC-6455 §5.5.3: Pong MUST echo the exact Application Data from Ping
                     pending_pongs.push(payload);
                 }
                 _ => {}
@@ -336,6 +543,12 @@ impl LinuxQuorumWsSession {
             let _ = self.send_masked_frame(0x88, &[]);
             return Err("WS Close frame received from server".to_string());
         }
-        Ok(processed)
+        Ok(actionable)
+    }
+
+    pub fn drain_inbound_frames(&mut self) -> Result<usize, String> {
+        let before = self.frames_drained;
+        let _ = self.poll_inbound_envelopes(None)?;
+        Ok((self.frames_drained - before) as usize)
     }
 }

@@ -82,6 +82,7 @@ impl core::fmt::Debug for NodeIdentity {
 /// from repudiating poisoned tensor activations during probabilistic Canary audits.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedHopCommitment {
+    #[serde(alias = "request_id")]
     pub job_id: String,
     pub model_id: String,
     pub layer_start: usize,
@@ -166,6 +167,40 @@ impl NodeIdentity {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn sign_hop_digests(
+        &self,
+        job_id: &str,
+        model_id: &str,
+        layer_start: usize,
+        layer_end: usize,
+        input_blake3: &str,
+        output_blake3: &str,
+        timestamp_ms: u64,
+    ) -> Result<SignedHopCommitment, String> {
+        let msg = SignedHopCommitment::canonical_signing_bytes(
+            job_id,
+            model_id,
+            layer_start,
+            layer_end,
+            input_blake3,
+            output_blake3,
+            timestamp_ms,
+        );
+        let signature_hex = sign_ed25519_detached_hex(&self.pkcs8_hex, &msg)?;
+        Ok(SignedHopCommitment {
+            job_id: job_id.to_string(),
+            model_id: model_id.to_string(),
+            layer_start,
+            layer_end,
+            input_blake3: input_blake3.to_string(),
+            output_blake3: output_blake3.to_string(),
+            timestamp_ms,
+            signer_pubkey_hex: self.public_key_hex.clone(),
+            signature_hex,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn sign_hop(
         &self,
         job_id: &str,
@@ -178,7 +213,7 @@ impl NodeIdentity {
     ) -> Result<SignedHopCommitment, String> {
         let input_blake3 = blake3_hash_hex(input_bytes);
         let output_blake3 = blake3_hash_hex(output_bytes);
-        let msg = SignedHopCommitment::canonical_signing_bytes(
+        self.sign_hop_digests(
             job_id,
             model_id,
             layer_start,
@@ -186,19 +221,7 @@ impl NodeIdentity {
             &input_blake3,
             &output_blake3,
             timestamp_ms,
-        );
-        let signature_hex = sign_ed25519_detached_hex(&self.pkcs8_hex, &msg)?;
-        Ok(SignedHopCommitment {
-            job_id: job_id.to_string(),
-            model_id: model_id.to_string(),
-            layer_start,
-            layer_end,
-            input_blake3,
-            output_blake3,
-            timestamp_ms,
-            signer_pubkey_hex: self.public_key_hex.clone(),
-            signature_hex,
-        })
+        )
     }
 }
 

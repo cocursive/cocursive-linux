@@ -150,6 +150,8 @@ pub fn run_full_zero_trust_self_test() -> Result<SelfTestReport, String> {
                     "label": "linux-selftest-x64"
                 })
                 .to_string()
+            } else if first.starts_with("POST /api/miner/worker/pubkey") {
+                serde_json::json!({ "ok": true }).to_string()
             } else if first.starts_with("GET /api/miner/worker/status") {
                 serde_json::json!({
                     "account_handle": "cc1_selftest23456789",
@@ -296,6 +298,7 @@ pub fn run_full_zero_trust_self_test() -> Result<SelfTestReport, String> {
             quiet: true,
             max_iterations: 2,
             fast_test_pacing_ms: Some(20),
+            auto_sync_shards: false,
         },
     )?;
 

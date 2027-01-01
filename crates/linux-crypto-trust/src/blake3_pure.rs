@@ -195,6 +195,7 @@ fn parent_output(left_cv: &[u32; 8], right_cv: &[u32; 8]) -> OutputNode {
 }
 
 /// Streaming BLAKE3 hasher using `< 2 KiB` of state regardless of file size (safe on multi-GB GGUF shards).
+#[derive(Clone)]
 pub struct Blake3Streamer {
     chunk_buf: [u8; CHUNK_LEN],
     chunk_fill: usize,

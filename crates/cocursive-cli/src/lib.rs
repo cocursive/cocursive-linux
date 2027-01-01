@@ -15,7 +15,10 @@ use linux_compute_engine::policy_tournament::{
     evaluate_full_8trial_suite, run_parallel_policy_tournament, CellEliteEntry, PolicyProgram,
     RegimeCell, TournamentConfig, DETERMINISTIC_SEED,
 };
-use linux_compute_engine::qwen_mt::{benchmark_quantized_matmul_scaling, MultiThreadQwenEngine};
+use linux_compute_engine::qwen_mt::{
+    benchmark_quantized_matmul_scaling, LayerSliceSpec, MultiThreadQwenEngine,
+    DEFAULT_SESSION_RING_CAP,
+};
 use linux_crypto_trust::blake3_pure::blake3_hash_reader;
 use linux_crypto_trust::ed25519_trust::NodeIdentity;
 use linux_crypto_trust::secret_scrubber::{mask_bearer_token, scan_prompt_for_secrets};
@@ -23,7 +26,9 @@ use linux_hardware_guard::os_affinity::verify_file_mode_0600;
 use linux_hardware_guard::simd_kernels::active_simd_backend_name;
 use linux_hardware_guard::topology::ComputeProfile;
 use linux_hardware_guard::LinuxHardwareSupervisor;
-use linux_mesh_client::protocol::{format_micro_tokens, LinuxMeshClient};
+use linux_mesh_client::protocol::{
+    format_micro_tokens, is_shard_required_for_slice, LinuxMeshClient,
+};
 use self_test::run_full_zero_trust_self_test;
 use serde::Serialize;
 use std::fs::File;
@@ -94,7 +99,7 @@ pub fn print_global_help() {
          \n\
          MODELS, INFERENCE & AUDIT:\n\
            models <ACTION>    list | sync | verify | clean (HTTP 206 Range + BLAKE3 verification)\n\
-           infer <PROMPT>     Run local multi-threaded Qwen2.5 codegen (with Client Secret Scrubber)\n\
+           infer-local        Run local multi-threaded Qwen2.5 codegen (--prompt \"...\" --max-tokens 32)\n\
            bench              Benchmark 1..N thread scaling (Policy VM Tournament + Q4_K MatMul)\n\
            doctor             Full hardware, SIMD, cgroups v2, 0600 permissions & TLS audit\n\
            update --check     Verify official release SHA-256 manifest (never auto-executes binaries)\n\
@@ -105,6 +110,8 @@ pub fn print_global_help() {
          MULTI-THREAD & HARDWARE FLAGS (for `init`, `start`, `tune`, `bench`, `service install`):\n\
            --threads <N|auto>         Explicit worker thread count (1..256 or auto)\n\
            --profile <NAME>           eco | balanced (default) | performance | max\n\
+           --layers <auto|START..END> Bounded layer slice to host in RAM (e.g. auto, 0..24, 0..12)\n\
+           --enable-inference         Auto-sync & host split-inference shards on `cocursive start`\n\
            --cpu-limit <10..100>      Average CPU duty-cycle cap percentage\n\
            --cpuset <LIST>            Pin worker threads to specific CPUs (e.g. 0-3,8-11)\n\
            --max-ram-mb <MB>          Hard resident memory ceiling (also honors cgroup memory.max)\n\
@@ -137,7 +144,13 @@ fn extract_infer_prompt(sub_args: &[String]) -> Option<&str> {
     if let Some(p) = flag_val(sub_args, "--prompt").or_else(|| flag_val(sub_args, "-p")) {
         return Some(p);
     }
-    const BOOL_FLAGS: &[&str] = &["--json", "--allow-secrets-local-only", "--headless", "--no-tui"];
+    const BOOL_FLAGS: &[&str] = &[
+        "--json",
+        "--allow-secrets-local-only",
+        "--headless",
+        "--no-tui",
+        "--enable-inference",
+    ];
     const VAL_FLAGS: &[&str] = &[
         "--threads",
         "--max-tokens",
@@ -151,6 +164,8 @@ fn extract_infer_prompt(sub_args: &[String]) -> Option<&str> {
         "--region",
         "--mode",
         "--proposals-per-thread",
+        "--layers",
+        "--power-tier",
     ];
     let mut i = 0usize;
     while i < sub_args.len() {
@@ -240,6 +255,22 @@ fn apply_cli_overrides_to_config(cfg: &mut NodeConfig, args: &[String]) -> Resul
             .parse::<usize>()
             .map_err(|_| format!("invalid --proposals-per-thread '{ppt}'"))?
             .clamp(4, 256);
+    }
+    if let Some(ly) = flag_val(args, "--layers") {
+        let _ = LayerSliceSpec::parse(ly)?;
+        cfg.layers = ly.trim().to_string();
+    }
+    if let Some(pt) = flag_val(args, "--power-tier") {
+        let low = pt.trim().to_ascii_lowercase();
+        if !matches!(
+            low.as_str(),
+            "backbone_24x7" | "docked_wifi_ac" | "battery_mobile"
+        ) {
+            return Err(format!(
+                "invalid --power-tier '{pt}' (expected backbone_24x7, docked_wifi_ac, or battery_mobile)"
+            ));
+        }
+        cfg.power_tier = low;
     }
     Ok(())
 }
@@ -491,12 +522,14 @@ pub fn run_cli_from_args(args: &[String], custom_home: Option<&Path>) -> i32 {
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(0);
             let headless = has_flag(sub_args, "--headless") || has_flag(sub_args, "--no-tui") || json_mode;
+            let auto_sync_shards = has_flag(sub_args, "--enable-inference");
             let opts = StartOptions {
                 headless,
                 json_stream: json_mode,
                 quiet: false,
                 max_iterations,
                 fast_test_pacing_ms: None,
+                auto_sync_shards,
             };
             match run_node_daemon(&paths, cfg, &opts) {
                 Ok(_) => EXIT_OK,
@@ -758,10 +791,33 @@ pub fn run_cli_from_args(args: &[String], custom_home: Option<&Path>) -> i32 {
                         Ok(m) => m,
                         Err(e) => return emit_cli_error(json_mode, EXIT_NETWORK, &e),
                     };
+                    let slice_spec = match LayerSliceSpec::parse(&cfg.layers) {
+                        Ok(s) => s,
+                        Err(e) => return emit_cli_error(json_mode, EXIT_USAGE, &e),
+                    };
+                    let total_layers = manifest
+                        .extra
+                        .get("config")
+                        .and_then(|c| c.get("num_layers"))
+                        .and_then(|n| n.as_u64())
+                        .map(|n| n as usize)
+                        .unwrap_or_else(|| {
+                            manifest
+                                .shards
+                                .iter()
+                                .filter(|s| s.kind == "transformer_layer")
+                                .count()
+                                .max(1)
+                        });
+                    let target_shards: Vec<_> = manifest
+                        .shards
+                        .iter()
+                        .filter(|e| is_shard_required_for_slice(e, slice_spec, total_layers))
+                        .collect();
                     let mut downloaded = 0usize;
                     let mut cached = 0usize;
-                    let total = manifest.shards.len();
-                    for (idx, entry) in manifest.shards.iter().enumerate() {
+                    let total = target_shards.len();
+                    for (idx, entry) in target_shards.iter().enumerate() {
                         if !json_mode {
                             println!(
                                 "[{}/{}] Verifying / syncing {} ({:.2} MB, BLAKE3 {}...)",
@@ -843,12 +899,12 @@ pub fn run_cli_from_args(args: &[String], custom_home: Option<&Path>) -> i32 {
             }
         }
 
-        "infer" => {
+        "infer" | "infer-local" => {
             let Some(prompt) = extract_infer_prompt(sub_args) else {
                 return emit_cli_error(
                     json_mode,
                     EXIT_USAGE,
-                    "missing prompt string (usage: `cocursive infer \"fn binary_search(\" [--threads 4]`)",
+                    "missing prompt string (usage: `cocursive infer-local --prompt \"fn binary_search(\" --max-tokens 32 [--json]`)",
                 );
             };
             if !has_flag(sub_args, "--allow-secrets-local-only") {
@@ -884,9 +940,10 @@ pub fn run_cli_from_args(args: &[String], custom_home: Option<&Path>) -> i32 {
                 .unwrap_or(32)
                 .clamp(1, 512);
 
+            let active_shards_dir = paths.effective_shards_dir();
             let mut engine = match MultiThreadQwenEngine::load_from_shards_dir_supervised(
-                &paths.shards_dir,
-                512,
+                &active_shards_dir,
+                DEFAULT_SESSION_RING_CAP.max(512),
                 Some(&sup),
             ) {
                 Ok(e) => e,
@@ -903,6 +960,8 @@ pub fn run_cli_from_args(args: &[String], custom_home: Option<&Path>) -> i32 {
                 Ok((completion, count, decode_tps)) => {
                     let out = serde_json::json!({
                         "ok": true,
+                        "model_id": engine.model_id(),
+                        "hosted_layers": format!("{}..{}", engine.hosted_layer_start(), engine.hosted_layer_end()),
                         "threads": active_th,
                         "active_simd_kernel": active_simd_backend_name(),
                         "layers": engine.num_layers(),
@@ -1312,17 +1371,522 @@ mod tests {
         );
         assert_eq!(rc_st, EXIT_OK);
 
-        // 7. Leading-dash PEM secret prompt on `cocursive infer` must return EXIT_SECURITY (5), not EXIT_USAGE (2)
+        // 7. Leading-dash PEM secret prompt on `cocursive infer-local` must return EXIT_SECURITY (5), not EXIT_USAGE (2)
         let rc_pem = run_cli_from_args(
             &[
                 "cocursive".into(),
-                "infer".into(),
+                "infer-local".into(),
+                "--prompt".into(),
                 "-----BEGIN OPENSSH PRIVATE KEY-----".into(),
                 "--json".into(),
             ],
             Some(&tmp_home),
         );
         assert_eq!(rc_pem, EXIT_SECURITY);
+
+        let _ = std::fs::remove_dir_all(&tmp_home);
+    }
+
+    #[test]
+    fn non_blocking_ws_inference_dispatch_while_pouc_forge_runs_and_infer_local() {
+        use linux_compute_engine::fwht_split::{DeterministicRng, f32_to_f16_bits, QWEN_05B_HIDDEN};
+        use linux_crypto_trust::blake3_pure::blake3_hash_hex;
+        use linux_mesh_client::ws_quorum::{compute_ws_accept_header, WsSignalEnvelope};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let tmp_home = std::env::temp_dir().join(format!(
+            "cocursive_ws_infer_dispatch_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_home);
+        let paths = NodePaths::resolve(Some(&tmp_home));
+        paths.ensure_dirs().unwrap();
+
+        // Synthesize a compact 4-layer 896-dim Qwen shard set in `paths.shards_dir`
+        {
+            let dir = &paths.shards_dir;
+            let hidden = QWEN_05B_HIDDEN;
+            let inter = 256usize;
+            let num_q_heads = 14usize;
+            let num_kv_heads = 2usize;
+            let head_dim = 64usize;
+            let kv_dim = num_kv_heads * head_dim;
+            let vocab_size = 320usize;
+            let eps = 1e-6f32;
+            let theta = 1_000_000.0f32;
+            let mut rng = DeterministicRng::new(0xAE74_2026);
+            let pack_f32 = |vals: &[f32]| -> Vec<u8> {
+                vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+            };
+            let pack_q8 = |in_d: usize, out_d: usize, sc: f32, r: &mut DeterministicRng| -> Vec<u8> {
+                let d_f16 = f32_to_f16_bits(sc / 127.0);
+                let mut out = Vec::with_capacity(out_d * (in_d / 32) * 34);
+                for _ in 0..(out_d * (in_d / 32)) {
+                    out.extend_from_slice(&d_f16.to_le_bytes());
+                    for _ in 0..32 {
+                        out.push((((r.next_u32() % 101) as i32 - 50) as i8) as u8);
+                    }
+                }
+                out
+            };
+            let mut m_shards = Vec::new();
+            let mut save = |name: &str, kind: &str, l: Option<usize>, p: Option<usize>, b: &[u8]| {
+                std::fs::write(dir.join(name), b).unwrap();
+                m_shards.push(serde_json::json!({
+                    "filename": name,
+                    "kind": kind,
+                    "layer_index": l,
+                    "part_index": p,
+                    "byte_size": b.len() as u64,
+                    "blake3": blake3_hash_hex(b),
+                }));
+            };
+            let emb_w = pack_q8(hidden, vocab_size, 0.2, &mut rng);
+            let mut emb = Vec::from(&b"AMESHEMB"[..]);
+            emb.extend_from_slice(&(vocab_size as u32).to_le_bytes());
+            emb.extend_from_slice(&(hidden as u32).to_le_bytes());
+            emb.extend_from_slice(&8u32.to_le_bytes());
+            emb.extend_from_slice(&(emb_w.len() as u32).to_le_bytes());
+            emb.extend_from_slice(&emb_w);
+            save("embed_tokens.bin", "embed_tokens", None, None, &emb);
+
+            let ones_h = vec![1.0f32; hidden];
+            let zero_h = vec![0.0f32; hidden];
+            let zero_kv = vec![0.0f32; kv_dim];
+            for l in 0..4usize {
+                let tensors: [(u32, usize, usize, Vec<u8>); 12] = [
+                    (0, hidden, 1, pack_f32(&ones_h)),
+                    (8, hidden, hidden, pack_q8(hidden, hidden, 0.08, &mut rng)),
+                    (0, hidden, 1, pack_f32(&zero_h)),
+                    (8, hidden, kv_dim, pack_q8(hidden, kv_dim, 0.08, &mut rng)),
+                    (0, kv_dim, 1, pack_f32(&zero_kv)),
+                    (8, hidden, kv_dim, pack_q8(hidden, kv_dim, 0.08, &mut rng)),
+                    (0, kv_dim, 1, pack_f32(&zero_kv)),
+                    (8, hidden, hidden, pack_q8(hidden, hidden, 0.06, &mut rng)),
+                    (0, hidden, 1, pack_f32(&ones_h)),
+                    (8, hidden, inter, pack_q8(hidden, inter, 0.08, &mut rng)),
+                    (8, hidden, inter, pack_q8(hidden, inter, 0.08, &mut rng)),
+                    (8, inter, hidden, pack_q8(inter, hidden, 0.06, &mut rng)),
+                ];
+                let mut lb = Vec::from(&b"AMESHLYR"[..]);
+                for v in [l, hidden, inter, num_q_heads, num_kv_heads, head_dim] {
+                    lb.extend_from_slice(&(v as u32).to_le_bytes());
+                }
+                lb.extend_from_slice(&eps.to_le_bytes());
+                lb.extend_from_slice(&theta.to_le_bytes());
+                lb.extend_from_slice(&12u32.to_le_bytes());
+                let mut off = 44 + 12 * 20;
+                for (gt, id, od, d) in &tensors {
+                    lb.extend_from_slice(&gt.to_le_bytes());
+                    lb.extend_from_slice(&(*id as u32).to_le_bytes());
+                    lb.extend_from_slice(&(*od as u32).to_le_bytes());
+                    lb.extend_from_slice(&(off as u32).to_le_bytes());
+                    lb.extend_from_slice(&(d.len() as u32).to_le_bytes());
+                    off += d.len();
+                }
+                for (_, _, _, d) in &tensors {
+                    lb.extend_from_slice(d);
+                }
+                save(&format!("layer_{l:02}.bin"), "transformer_layer", Some(l), None, &lb);
+            }
+            let norm_b = pack_f32(&ones_h);
+            let lmw = pack_q8(hidden, vocab_size, 0.2, &mut rng);
+            let mut lmb = Vec::from(&b"AMESHLMH"[..]);
+            for v in [0u32, 1, 0, vocab_size as u32, hidden as u32] {
+                lmb.extend_from_slice(&v.to_le_bytes());
+            }
+            lmb.extend_from_slice(&eps.to_le_bytes());
+            lmb.extend_from_slice(&8u32.to_le_bytes());
+            lmb.extend_from_slice(&(lmw.len() as u32).to_le_bytes());
+            lmb.extend_from_slice(&norm_b);
+            lmb.extend_from_slice(&lmw);
+            save("norm_lm_head_part0.bin", "partitioned_lm_head", None, Some(0), &lmb);
+
+            let mut byte_to_char = ['\0'; 256];
+            let mut extra = 0u32;
+            for b in 0u16..256 {
+                let direct = (33..=126).contains(&b)
+                    || (161..=172).contains(&b)
+                    || (174..=255).contains(&b);
+                let cp = if direct { b as u32 } else { 256 + extra };
+                if !direct {
+                    extra += 1;
+                }
+                byte_to_char[b as usize] = char::from_u32(cp).unwrap_or('?');
+            }
+            let mut tokens: Vec<String> = (0..256).map(|b| byte_to_char[b].to_string()).collect();
+            while tokens.len() < vocab_size - 2 {
+                tokens.push(format!("tok_{}", tokens.len()));
+            }
+            tokens.push("<|endoftext|>".into());
+            tokens.push("<|im_end|>".into());
+            let tj = serde_json::to_vec(&serde_json::json!({
+                "eos_token_id": (vocab_size - 1) as u32,
+                "tokens": tokens,
+                "merges": [],
+            }))
+            .unwrap();
+            save("tokenizer.json", "bpe_tokenizer", None, None, &tj);
+            let man = serde_json::json!({
+                "source_gguf": "qwen2.5-coder-0.5b-synth.gguf",
+                "config": { "num_layers": 4, "hidden_size": hidden, "eos_token_id": (vocab_size - 1) as u32 },
+                "shards": m_shards,
+            });
+            std::fs::write(dir.join("manifest.json"), serde_json::to_vec_pretty(&man).unwrap()).unwrap();
+        }
+
+        // 1. Verify `cocursive infer-local --prompt "fn x(" --max-tokens 3 --json` succeeds offline
+        let rc_local = run_cli_from_args(
+            &[
+                "cocursive".into(),
+                "infer-local".into(),
+                "--prompt".into(),
+                "fn x(".into(),
+                "--max-tokens".into(),
+                "3".into(),
+                "--threads".into(),
+                "2".into(),
+                "--json".into(),
+            ],
+            Some(&tmp_home),
+        );
+        assert_eq!(rc_local, EXIT_OK);
+
+        // 2. Verify non-blocking WS `InferStageRequest` dispatch while a 1,800 ms PoUC cycle is active!
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _ = listener.set_nonblocking(true);
+        let addr = listener.local_addr().unwrap();
+        let ident = NodeIdentity::load_or_create(&paths.identity_key_file).unwrap();
+        let expected_pubkey = ident.public_key_hex.clone();
+
+        let creds = StoredCredentials {
+            worker_token: "ccw_abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".into(),
+            account_handle: "cc1_test234567892345".into(),
+            device_id: "dev_wsdisp01".into(),
+            device_label: "ws-disp-node".into(),
+            platform: "LINUX-X64".into(),
+            paired_at_unix_ms: 1,
+        };
+        creds.save_secure(&paths.credentials_file).unwrap();
+
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_c = Arc::clone(&stop_srv);
+        let verified_stage_resp = Arc::new(AtomicBool::new(false));
+        let verified_stage_c = Arc::clone(&verified_stage_resp);
+
+        let srv_thread = std::thread::spawn(move || {
+            while !stop_srv_c.load(Ordering::Relaxed) {
+                let mut stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(2_000)));
+                let mut buf = [0u8; 16_384];
+                let Ok(n) = stream.read(&mut buf) else { continue };
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+
+                if first.starts_with("GET /ws/signal") {
+                    assert!(
+                        req.to_ascii_lowercase().contains("authorization: bearer ccw_"),
+                        "WS upgrade must carry Authorization: Bearer ccw_... header"
+                    );
+                    let ws_key = req
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("sec-websocket-key")
+                                .then(|| v.trim())
+                        })
+                        .unwrap_or("");
+                    let acc = compute_ws_accept_header(ws_key);
+                    let hs = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n"
+                    );
+                    stream.write_all(hs.as_bytes()).unwrap();
+
+                    // Read masked Register frame and verify `"native_split_infer"` is advertised (and NEVER `"webrtc_split"`)!
+                    let mut rbuf = [0u8; 4096];
+                    let rn = stream.read(&mut rbuf).unwrap();
+                    let decode_masked = |raw: &[u8]| -> Vec<u8> {
+                        let len_code = (raw[1] & 0x7F) as usize;
+                        let (hdr, plen) = if len_code <= 125 {
+                            (2, len_code)
+                        } else {
+                            (4, u16::from_be_bytes([raw[2], raw[3]]) as usize)
+                        };
+                        let mask = [raw[hdr], raw[hdr + 1], raw[hdr + 2], raw[hdr + 3]];
+                        raw[hdr + 4..hdr + 4 + plen]
+                            .iter()
+                            .enumerate()
+                            .map(|(i, b)| b ^ mask[i % 4])
+                            .collect()
+                    };
+                    let reg_json = String::from_utf8_lossy(&decode_masked(&rbuf[..rn])).into_owned();
+                    assert!(reg_json.contains("native_split_infer"), "reg_json: {reg_json}");
+                    assert!(!reg_json.contains("webrtc_split"), "reg_json: {reg_json}");
+                    assert!(!reg_json.contains("ccw_"), "WS JSON must never leak raw ccw_ token");
+
+                    // Wait 120 ms so the daemon is mid-PoUC cycle, then dispatch a unicast InferStageRequest
+                    // and assert round-trip dispatch + Ed25519 signing finishes well below the 1,800 ms PoUC pacing!
+                    std::thread::sleep(Duration::from_millis(120));
+                    let t_req = Instant::now();
+                    let stage_req = WsSignalEnvelope::InferStageRequest {
+                        stage_req_id: "sreq_1".into(),
+                        request_id: "req_ws_fast_01".into(),
+                        model_id: "qwen2.5-coder-0.5b".into(),
+                        layer_start: 0,
+                        layer_end: 4,
+                        total_model_layers: 4,
+                        start_pos: 0,
+                        batch_len: 3,
+                        token_ids: vec![65, 66, 67],
+                        fwht_packets_hex: None,
+                        packet_wire_len: None,
+                        output_mode: "sample_token".into(),
+                        temperature: 0.0,
+                        sample_seed: 0,
+                    };
+                    let payload = serde_json::to_vec(&stage_req).unwrap();
+                    let mut frame = vec![0x81];
+                    if payload.len() <= 125 {
+                        frame.push(payload.len() as u8);
+                    } else {
+                        frame.push(126);
+                        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                    }
+                    frame.extend_from_slice(&payload);
+                    stream.write_all(&frame).unwrap();
+                    stream.flush().unwrap();
+
+                    let mut resp_buf = [0u8; 8192];
+                    let sn = stream.read(&mut resp_buf).unwrap();
+                    let rtt_ms = t_req.elapsed().as_millis();
+                    assert!(
+                        rtt_ms < 600,
+                        "WS InferStageRequest must not wait for 1,800 ms PoUC cycle (took {rtt_ms} ms)"
+                    );
+                    let decoded_resp = decode_masked(&resp_buf[..sn]);
+                    let parsed_resp: WsSignalEnvelope =
+                        serde_json::from_slice(&decoded_resp).expect("parse InferStageResponse");
+                    if let WsSignalEnvelope::InferStageResponse {
+                        ok,
+                        sampled_token_id,
+                        hop_commitment: Some(comm),
+                        ..
+                    } = parsed_resp
+                    {
+                        assert!(ok);
+                        assert!(sampled_token_id.is_some());
+                        assert_eq!(comm.signer_pubkey_hex, expected_pubkey);
+                        comm.verify().expect("verify Ed25519 SignedHopCommitment");
+                        verified_stage_c.store(true, Ordering::SeqCst);
+                    } else {
+                        panic!("unexpected WS response: {parsed_resp:?}");
+                    }
+                    // Keep WS socket alive until daemon finishes iteration 1
+                    while !stop_srv_c.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    continue;
+                }
+
+                let body = if first.starts_with("POST /api/miner/worker/pubkey") {
+                    "{\"ok\":true}".to_string()
+                } else if first.starts_with("GET /api/miner/worker/status") {
+                    serde_json::json!({
+                        "account_handle": "cc1_test234567892345",
+                        "device_id": "dev_wsdisp01",
+                        "device_label": "ws-disp-node",
+                        "account_balance_micro": 500_000,
+                        "device_earned_micro": 50_000,
+                        "verified_batches": 1,
+                        "promotions_won": 0,
+                        "display_symbol": "\u{0166}"
+                    })
+                    .to_string()
+                } else if first.starts_with("GET /api/miner/split-challenge") {
+                    serde_json::json!({
+                        "job_id": "job_s1",
+                        "job_nonce": "wasm_split.L1_123.00000000ae742026.9999999999999.sig",
+                        "challenge_seed": 0xAE74_2026u32,
+                        "layer_index": 1,
+                        "hidden_dim": 896,
+                        "quant_bits": 4,
+                        "error_beta": 0.15
+                    })
+                    .to_string()
+                } else if first.starts_with("POST /api/miner/split-verify") {
+                    serde_json::json!({
+                        "verified": true,
+                        "measured_cosine": 0.9965,
+                        "reward_minted_micro": 50_000,
+                        "account_balance_micro": 550_000,
+                        "display_symbol": "\u{0166}"
+                    })
+                    .to_string()
+                } else {
+                    "{\"accepted\":true}".to_string()
+                };
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(http.as_bytes());
+            }
+        });
+
+        let cfg = NodeConfig {
+            server_url: format!("http://{addr}"),
+            node_name: "ws-disp-node".into(),
+            region: "EuEast".into(),
+            mode: "split".into(),
+            profile: "balanced".into(),
+            threads: 2,
+            layers: "0..4".into(),
+            ..Default::default()
+        };
+        let snap = run_node_daemon(
+            &paths,
+            cfg,
+            &StartOptions {
+                headless: true,
+                json_stream: false,
+                quiet: true,
+                max_iterations: 2,
+                fast_test_pacing_ms: Some(450),
+                auto_sync_shards: false,
+            },
+        )
+        .expect("run daemon with live WS inference");
+
+        stop_srv.store(true, Ordering::SeqCst);
+        let _ = srv_thread.join();
+
+        assert!(verified_stage_resp.load(Ordering::SeqCst));
+        assert_eq!(snap.hosted_model.as_deref(), Some("qwen2.5-coder-0.5b"));
+        assert_eq!(snap.hosted_layers.as_deref(), Some("0..4"));
+        assert_eq!(snap.infer_requests_served, 1);
+        assert_eq!(snap.infer_tokens_generated, 1);
+
+        // 3. [P2-3 Audit Regression]: Verify WS inference dispatcher preserves CPU pinning (`pin_cpus`)
+        //    and `nice_increment` (`+19` eco / `+10` balanced), and immediately rejects stages when
+        //    `cocursive pause` (`RuntimeControlCommand`) or thermal throttling is active!
+        {
+            use crate::daemon_loop::{
+                handle_inbound_stage_request, WorkerPoolScheduleConfig, WsDispatcherShared,
+            };
+            use linux_hardware_guard::thermal::LinuxThermalController;
+            use linux_mesh_client::ws_quorum::WsSignalEnvelope;
+            use std::sync::{
+                atomic::{AtomicBool, AtomicU64},
+                Mutex,
+            };
+
+            let mut eng = MultiThreadQwenEngine::load_slice_from_shards_dir_supervised(
+                &paths.shards_dir,
+                LayerSliceSpec::Auto,
+                64,
+                None,
+            )
+            .expect("load 4-layer engine for P2-3 check");
+            eng.ensure_pool_threads(2, &[0, 1], 19);
+            assert_eq!(eng.pool_schedule_snapshot(), (2, vec![0, 1], 19));
+
+            let eng_arc = Arc::new(Mutex::new(eng));
+            let shared = WsDispatcherShared {
+                stop: AtomicBool::new(false),
+                allow_compute: AtomicBool::new(true),
+                paused: AtomicBool::new(false),
+                thermal_throttled: AtomicBool::new(false),
+                ws_connected: AtomicBool::new(true),
+                pool_schedule: Mutex::new(WorkerPoolScheduleConfig {
+                    active_threads: 2,
+                    target_pin_cpus: vec![0, 1],
+                    nice_increment: 19,
+                    cpu_limit_pct: 75,
+                }),
+                control_file: paths.control_file.clone(),
+                rtt_ms_x10: AtomicU64::new(120),
+                pause_temp_c_x10: AtomicU64::new(750),
+                infer_requests_served: AtomicU64::new(0),
+                infer_tokens_generated: AtomicU64::new(0),
+                last_infer_event: Mutex::new(None),
+            };
+            let mut therm = LinuxThermalController::new(75.0);
+
+            let stage_req = WsSignalEnvelope::InferStageRequest {
+                stage_req_id: "sreq_p23_1".into(),
+                request_id: "inf_p23_check".into(),
+                model_id: "qwen2.5-coder-0.5b".into(),
+                layer_start: 0,
+                layer_end: 4,
+                total_model_layers: 4,
+                start_pos: 0,
+                batch_len: 2,
+                token_ids: vec![65, 66],
+                fwht_packets_hex: None,
+                packet_wire_len: None,
+                output_mode: "sample_token".into(),
+                temperature: 0.0,
+                sample_seed: 42,
+            };
+
+            let resp_ok = handle_inbound_stage_request(
+                stage_req.clone(),
+                &Some(Arc::clone(&eng_arc)),
+                &ident,
+                &mut therm,
+                &shared,
+            )
+            .expect("stage response");
+            match resp_ok {
+                WsSignalEnvelope::InferStageResponse { ok, .. } => assert!(ok),
+                other => panic!("expected InferStageResponse, got {other:?}"),
+            }
+            assert_eq!(
+                eng_arc.lock().unwrap().pool_schedule_snapshot(),
+                (2, vec![0, 1], 19),
+                "InferStageRequest MUST preserve pin_cpus [0, 1] and nice_increment 19"
+            );
+
+            // Simulate `cocursive pause` writing `runtime_control.json` mid-tournament
+            let pause_cmd = RuntimeControlCommand {
+                issued_unix_ms: now_unix_ms(),
+                paused: Some(true),
+                ..Default::default()
+            };
+            pause_cmd.write_atomic(&paths.control_file).unwrap();
+
+            let resp_paused = handle_inbound_stage_request(
+                stage_req,
+                &Some(Arc::clone(&eng_arc)),
+                &ident,
+                &mut therm,
+                &shared,
+            )
+            .expect("paused stage response");
+            match resp_paused {
+                WsSignalEnvelope::InferStageResponse { ok, error, .. } => {
+                    assert!(!ok, "paused node MUST reject stage execution");
+                    assert_eq!(error.as_deref(), Some("node paused or thermally throttled"));
+                }
+                other => panic!("expected paused InferStageResponse, got {other:?}"),
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&tmp_home);
     }

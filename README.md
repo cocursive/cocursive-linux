@@ -1,4 +1,4 @@
-# CoCursive / AetherMesh Linux Node (`v0.5.0`)
+# CoCursive / AetherMesh Linux Node (`v0.6.0`)
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
 [![Targets](https://img.shields.io/badge/Linux-x86__64%20%7C%20aarch64%20(static%20musl)-FCC624.svg)](.github/workflows/build-and-verify.yml)
@@ -51,7 +51,10 @@ When you start `cocursive start` (interactively or under rootless `systemd --use
 # 3. Link to your cocursive.com account (generate 6-char code under "+ Add Linux Server / PC")
 ./cocursive pair K9P-4X2 --name "homelab-ryzen"
 
-# 4. Run with live Task-Manager terminal TUI (or install as 24/7 rootless systemd service)
+# 4. Sync BLAKE3-verified Qwen2.5 shards (or slice `--layers 0..12`) for native_split_infer
+./cocursive models sync
+
+# 5. Run with live Task-Manager terminal TUI (or install as 24/7 rootless systemd service)
 ./cocursive start
 # --- OR for 24/7 unattended server operation: ---
 ./cocursive service install --user --threads 4 --cpu-limit 80

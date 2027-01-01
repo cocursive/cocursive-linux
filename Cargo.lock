@@ -20,7 +20,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "cocursive-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "linux-compute-engine",
  "linux-crypto-trust",
@@ -61,7 +61,7 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "linux-compute-engine"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "linux-crypto-trust",
  "linux-hardware-guard",
@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "linux-crypto-trust"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "linux-hardware-guard",
  "ring",
@@ -81,14 +81,14 @@ dependencies = [
 
 [[package]]
 name = "linux-hardware-guard"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "linux-mesh-client"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "linux-compute-engine",
  "linux-crypto-trust",

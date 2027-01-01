@@ -10,6 +10,7 @@ use linux_compute_engine::policy_tournament::{
     AnchorRejectReason, CandidateEvaluation, CellEliteEntry, FailedHypothesis, PolicyInputs,
     PolicyProgram, RegimeCell,
 };
+use linux_compute_engine::qwen_mt::LayerSliceSpec;
 use linux_crypto_trust::blake3_pure::{blake3_hash_reader, constant_time_eq, Blake3Streamer};
 use linux_crypto_trust::ed25519_trust::{
     canonical_shard_manifest_message, verify_ed25519_detached_hex,
@@ -458,6 +459,37 @@ fn is_safe_shard_filename(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+/// Determines whether a manifest shard entry is required for a bounded `LayerSliceSpec`.
+pub fn is_shard_required_for_slice(
+    entry: &ShardEntryWire,
+    slice_spec: LayerSliceSpec,
+    total_layers: usize,
+) -> bool {
+    match slice_spec {
+        LayerSliceSpec::Auto => true,
+        LayerSliceSpec::Range { start, end } => {
+            let fname = entry.filename.as_str();
+            if fname == "embed_tokens.bin" || entry.kind == "embed_tokens" {
+                start == 0
+            } else if entry.kind == "transformer_layer" || fname.starts_with("layer_") {
+                if let Some(l) = entry.layer_index {
+                    l >= start && l < end
+                } else {
+                    true
+                }
+            } else if entry.kind == "partitioned_lm_head"
+                || entry.kind == "bpe_tokenizer"
+                || fname.starts_with("norm_lm_head_part")
+                || fname == "tokenizer.json"
+            {
+                end >= total_layers
+            } else {
+                true
+            }
+        }
+    }
+}
+
 /// Zero-Trust HTTPS & Shard Sync client for Linux CoCursive nodes with persistent `Keep-Alive` pooling.
 pub struct LinuxMeshClient {
     endpoint: ParsedEndpoint,
@@ -586,6 +618,34 @@ impl LinuxMeshClient {
             .map_err(|e| format!("failed parsing pair/claim JSON: {e}"))?;
         self.worker_token = Some(resp.worker_token.clone());
         Ok(resp)
+    }
+
+    /// Announces or backfills the worker's 32-byte `Ed25519` public key (`64` lowercase hex chars)
+    /// via `POST /api/miner/worker/pubkey` so pre-existing `v0.5.0` paired nodes upgraded to `v0.6.0`
+    /// bind their signing key once if `NULL` (server fails closed on mismatch if already bound).
+    pub fn announce_worker_pubkey(&mut self, public_key_ed25519: &str) -> Result<(), String> {
+        if self.worker_token.is_none() {
+            return Err("cannot announce worker pubkey without paired worker_token".to_string());
+        }
+        let pk = public_key_ed25519.trim().to_ascii_lowercase();
+        if pk.len() != 64 || !pk.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid 64-hex Ed25519 public key".to_string());
+        }
+        let payload = serde_json::json!({
+            "public_key_ed25519": pk,
+        })
+        .to_string();
+        let (status, body) = self.json_req(
+            "POST",
+            "/api/miner/worker/pubkey",
+            true,
+            Some(&payload),
+            self.timeout_ms,
+        )?;
+        if status == 200 || status == 404 {
+            return Ok(());
+        }
+        Err(Self::parse_api_error(status, &body))
     }
 
     pub fn fetch_worker_status(&mut self) -> Result<WorkerStatusResponse, String> {

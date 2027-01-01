@@ -138,15 +138,21 @@ pub fn scan_prompt_for_secrets(prompt: &str) -> SecretScanVerdict {
     }
 
     for (prefix, min_tail, cat) in [
-        ("ccw_", 24usize, "COCURSIVE_WORKER_TOKEN"),
-        ("ccs_", 24, "COCURSIVE_SESSION_TOKEN"),
-        ("ccm_", 24, "COCURSIVE_MAGIC_TOKEN"),
-        ("sk-ant-", 20, "ANTHROPIC_API_KEY"),
-        ("sk-proj-", 20, "OPENAI_PROJECT_KEY"),
-        ("sk_live_", 16, "STRIPE_LIVE_SECRET"),
-        ("ghp_", 24, "GITHUB_PAT"),
-        ("github_pat_", 24, "GITHUB_FINE_GRAINED_PAT"),
-        ("xoxb-", 18, "SLACK_BOT_TOKEN"),
+        ("ccw_", 12usize, "COCURSIVE_WORKER_TOKEN"),
+        ("ccs_", 12, "COCURSIVE_SESSION_TOKEN"),
+        ("ccm_", 12, "COCURSIVE_MAGIC_TOKEN"),
+        ("sk-ant-", 8, "ANTHROPIC_API_KEY"),
+        ("sk-proj-", 8, "OPENAI_PROJECT_KEY"),
+        ("sk-live-", 8, "STRIPE_LIVE_SECRET"),
+        ("sk_live_", 8, "STRIPE_LIVE_SECRET"),
+        ("ghp_", 12, "GITHUB_PAT"),
+        ("github_pat_", 12, "GITHUB_FINE_GRAINED_PAT"),
+        ("AIza", 16, "GOOGLE_API_KEY"),
+        ("xoxb-", 10, "SLACK_TOKEN"),
+        ("xoxa-", 10, "SLACK_TOKEN"),
+        ("xoxp-", 10, "SLACK_TOKEN"),
+        ("xoxr-", 10, "SLACK_TOKEN"),
+        ("xoxs-", 10, "SLACK_TOKEN"),
     ] {
         if let Some(preview) = has_prefixed_alnum_token(prompt, prefix, min_tail) {
             findings.push(DetectedSecretFinding {

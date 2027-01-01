@@ -136,6 +136,21 @@ pub fn render_tui_frame(snap: &DaemonStatusSnapshot, no_color: bool) -> String {
         format!("{c_dim}HTTP PoUC Mode{c_reset}")
     };
 
+    let infer_str = match (&snap.hosted_model, &snap.hosted_layers) {
+        (Some(m), Some(l)) => {
+            let badge = if snap.native_split_infer_ready {
+                format!("{c_green}NATIVE SPLIT READY{c_reset}")
+            } else {
+                format!("{c_amber}LOCAL LOADED (pair account to serve mesh){c_reset}")
+            };
+            format!(
+                "{badge} [{m} L{l}]  |  {} reqs  |  {} tokens",
+                snap.infer_requests_served, snap.infer_tokens_generated
+            )
+        }
+        _ => format!("{c_dim}PoUC-Only (run `cocursive models sync` to host split-LLM layers){c_reset}"),
+    };
+
     let spark_tps = render_ascii_sparkline(&snap.tps_history, 36);
     let spark_evals = render_ascii_sparkline(&snap.evals_sec_history, 36);
 
@@ -151,6 +166,7 @@ pub fn render_tui_frame(snap: &DaemonStatusSnapshot, no_color: bool) -> String {
           Threads   : {c_bold}{} worker threads{c_reset}  (Profile: {}  |  CPU Cap: {}%)\n\
           Memory/Thm: {:.1} / {:.0} MB RSS  |  Thermal: {}\n\
           Network   : {}  |  RTT {:.1} ms (±{:.1} ms)  |  {}\n\
+          Inference : {infer_str}\n\
           Target    : {c_cyan}{}{c_reset}  |  Cosine {:.4} (>= 0.9650)  |  {} total evals\n\
          {c_cyan}-------------------------------------------------------------------------------{c_reset}\n\
           Regime TPS [{:>6.2} tok/s ] {c_green}{spark_tps}{c_reset}\n\
@@ -236,7 +252,7 @@ pub fn generate_manpage_roff() -> String {
 
 /// Generates shell completion scripts (`bash`, `zsh`, or `fish`).
 pub fn generate_shell_completions(shell: &str) -> Result<String, String> {
-    let cmds = "init pair whoami balance unlink start top status tune pause resume stop service models infer bench doctor update completions man self-test";
+    let cmds = "init pair whoami balance unlink start top status tune pause resume stop service models infer infer-local bench doctor update completions man self-test";
     match shell.trim().to_ascii_lowercase().as_str() {
         "bash" => Ok(format!(
             "_cocursive_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [ $COMP_CWORD -eq 1 ]; then\n    COMPREPLY=( $(compgen -W \"{cmds}\" -- \"$cur\") )\n  else\n    COMPREPLY=( $(compgen -W \"--json --threads --profile --cpu-limit --cpuset --headless --server-url --help\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _cocursive_completions cocursive\n"

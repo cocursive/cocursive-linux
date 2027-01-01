@@ -1,7 +1,11 @@
 // /crates/linux-compute-engine/src/qwen_mt.rs
 #![forbid(unsafe_code)]
 
-use crate::fwht_split::{f16_bits_to_f32, f32_to_f16_bits, DeterministicRng};
+use crate::fwht_split::{
+    f16_bits_to_f32, f32_to_f16_bits, CompressedResidualPacket, DeterministicRng,
+    FwhtErrorFeedbackCodec, QuantBits,
+};
+use linux_crypto_trust::blake3_pure::{blake3_hash_hex, constant_time_eq, Blake3Streamer};
 use linux_hardware_guard::cgroups_ram::ResidentLease;
 use linux_hardware_guard::os_affinity::{
     apply_unprivileged_nice_hint, pin_current_thread_to_cores,
@@ -562,6 +566,35 @@ enum PoolTaskKind {
         blob: Arc<Vec<u8>>,
         vocab_start: usize,
     },
+    LmHeadTopK {
+        desc: TensorSliceDesc,
+        blob: Arc<Vec<u8>>,
+        vocab_start: usize,
+        k: usize,
+    },
+}
+
+#[inline]
+fn push_topk_candidate(buf: &mut Vec<(u32, f32)>, cap: usize, id: u32, logit: f32) {
+    if !logit.is_finite() || cap == 0 {
+        return;
+    }
+    if buf.len() < cap {
+        buf.push((id, logit));
+        if buf.len() == cap {
+            buf.sort_by(|a, b| b.1.total_cmp(&a.1));
+        }
+        return;
+    }
+    if logit <= buf[cap - 1].1 {
+        return;
+    }
+    buf[cap - 1] = (id, logit);
+    let mut i = cap - 1;
+    while i > 0 && buf[i].1 > buf[i - 1].1 {
+        buf.swap(i, i - 1);
+        i -= 1;
+    }
 }
 
 struct PoolState {
@@ -578,6 +611,7 @@ struct PoolShared {
     input: RwLock<SharedInputBuffer>,
     worker_matvec_outs: Vec<Mutex<Vec<f32>>>,
     worker_argmax_outs: Vec<Mutex<(u32, f32)>>,
+    worker_topk_outs: Vec<Mutex<Vec<(u32, f32)>>>,
     num_threads: usize,
     pin_cpus: Vec<usize>,
     nice_increment: i32,
@@ -607,6 +641,7 @@ impl PersistentWorkerPool {
                 input: RwLock::new(SharedInputBuffer::default()),
                 worker_matvec_outs: Vec::new(),
                 worker_argmax_outs: Vec::new(),
+                worker_topk_outs: Vec::new(),
                 num_threads: 1,
                 pin_cpus: pin_cpus.to_vec(),
                 nice_increment,
@@ -619,9 +654,11 @@ impl PersistentWorkerPool {
 
         let mut worker_matvec_outs = Vec::with_capacity(threads);
         let mut worker_argmax_outs = Vec::with_capacity(threads);
+        let mut worker_topk_outs = Vec::with_capacity(threads);
         for _ in 0..threads {
             worker_matvec_outs.push(Mutex::new(Vec::with_capacity(4096)));
             worker_argmax_outs.push(Mutex::new((0u32, f32::NEG_INFINITY)));
+            worker_topk_outs.push(Mutex::new(Vec::with_capacity(32)));
         }
 
         let shared = Arc::new(PoolShared {
@@ -636,6 +673,7 @@ impl PersistentWorkerPool {
             input: RwLock::new(SharedInputBuffer::default()),
             worker_matvec_outs,
             worker_argmax_outs,
+            worker_topk_outs,
             num_threads: threads,
             pin_cpus: pin_cpus.to_vec(),
             nice_increment,
@@ -728,6 +766,42 @@ impl PersistentWorkerPool {
                                 .lock()
                                 .expect("worker argmax lock") = (best_id, best_val);
                         }
+                        PoolTaskKind::LmHeadTopK {
+                            desc,
+                            blob,
+                            vocab_start,
+                            k,
+                        } => {
+                            let chunk_rows = desc.out_dim.div_ceil(sh.num_threads).max(1);
+                            let start_r = worker_idx * chunk_rows;
+                            let end_r = (start_r + chunk_rows).min(desc.out_dim);
+                            let mut local_top = Vec::with_capacity(k);
+                            if start_r < end_r {
+                                let inp = sh.input.read().expect("input read lock");
+                                let (x_slice, q8_slice, q8k_slice) = inp.slices();
+                                let blob_bytes = blob.as_slice();
+                                for row in start_r..end_r {
+                                    let w_row = desc.row_bytes(blob_bytes, row);
+                                    let logit = compute_single_row_dot(
+                                        desc.ggml_type,
+                                        w_row,
+                                        x_slice,
+                                        q8_slice,
+                                        q8k_slice,
+                                    );
+                                    push_topk_candidate(
+                                        &mut local_top,
+                                        k,
+                                        (vocab_start + row) as u32,
+                                        logit,
+                                    );
+                                }
+                            }
+                            local_top.sort_by(|a, b| b.1.total_cmp(&a.1));
+                            *sh.worker_topk_outs[worker_idx]
+                                .lock()
+                                .expect("worker topk lock") = local_top;
+                        }
                     }
 
                     let mut guard = sh.state.lock().expect("pool done lock");
@@ -750,6 +824,14 @@ impl PersistentWorkerPool {
         self.shared.num_threads == num_threads
             && self.shared.pin_cpus.as_slice() == pin_cpus
             && self.shared.nice_increment == nice_inc
+    }
+
+    pub fn schedule_snapshot(&self) -> (usize, Vec<usize>, i32) {
+        (
+            self.shared.num_threads,
+            self.shared.pin_cpus.clone(),
+            self.shared.nice_increment,
+        )
     }
 
     pub fn execute_matvec(
@@ -875,6 +957,68 @@ impl PersistentWorkerPool {
             }
         }
         (best_id, best_val)
+    }
+
+    pub fn execute_lm_head_topk(
+        &self,
+        desc: &TensorSliceDesc,
+        blob: &Arc<Vec<u8>>,
+        vocab_start: usize,
+        h_norm: &[f32],
+        k: usize,
+    ) -> Vec<(u32, f32)> {
+        let cap = k.clamp(1, 64);
+        {
+            let mut inp = self.shared.input.write().expect("input write lock");
+            inp.prepare(desc.ggml_type, h_norm);
+        }
+
+        if self.shared.num_threads == 1 || desc.out_dim < 512 {
+            let inp = self.shared.input.read().expect("input read lock");
+            let (x_slice, q8_slice, q8k_slice) = inp.slices();
+            let blob_bytes = blob.as_slice();
+            let mut top = Vec::with_capacity(cap);
+            for r in 0..desc.out_dim {
+                let w_row = desc.row_bytes(blob_bytes, r);
+                let logit =
+                    compute_single_row_dot(desc.ggml_type, w_row, x_slice, q8_slice, q8k_slice);
+                push_topk_candidate(&mut top, cap, (vocab_start + r) as u32, logit);
+            }
+            top.sort_by(|a, b| b.1.total_cmp(&a.1));
+            return top;
+        }
+
+        {
+            let mut guard = self.shared.state.lock().expect("pool dispatch lock");
+            guard.completed_workers = 0;
+            guard.task = PoolTaskKind::LmHeadTopK {
+                desc: *desc,
+                blob: Arc::clone(blob),
+                vocab_start,
+                k: cap,
+            };
+            guard.generation = guard.generation.wrapping_add(1);
+            self.shared.start_cv.notify_all();
+            while guard.completed_workers < self.shared.num_threads {
+                guard = self.shared.done_cv.wait(guard).expect("pool done wait");
+            }
+            guard.task = PoolTaskKind::Idle;
+        }
+
+        let mut merged = Vec::with_capacity(cap);
+        for topk_mutex in self
+            .shared
+            .worker_topk_outs
+            .iter()
+            .take(self.shared.num_threads)
+        {
+            let local = topk_mutex.lock().expect("collect topk");
+            for &(tid, lgt) in local.iter() {
+                push_topk_candidate(&mut merged, cap, tid, lgt);
+            }
+        }
+        merged.sort_by(|a, b| b.1.total_cmp(&a.1));
+        merged
     }
 }
 
@@ -1147,6 +1291,28 @@ impl PartitionedLmHead {
             &norm_scratch[..self.hidden_size],
         )
     }
+
+    pub fn top_k_tokens_pooled(
+        &self,
+        h_final: &[f32],
+        norm_scratch: &mut [f32],
+        pool: &PersistentWorkerPool,
+        k: usize,
+    ) -> Vec<(u32, f32)> {
+        rms_norm_into(
+            h_final,
+            &self.output_norm,
+            self.rms_norm_eps,
+            &mut norm_scratch[..self.hidden_size],
+        );
+        pool.execute_lm_head_topk(
+            &self.weight_desc,
+            &self.blob,
+            self.vocab_start,
+            &norm_scratch[..self.hidden_size],
+            k,
+        )
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1275,6 +1441,16 @@ impl QwenBpeTokenizer {
         }
         String::from_utf8_lossy(&bytes).into_owned()
     }
+
+    pub fn is_stop_token(&self, token_id: u32) -> bool {
+        if token_id == self.eos_token_id {
+            return true;
+        }
+        matches!(
+            self.tokens.get(token_id as usize).map(String::as_str),
+            Some("<|endoftext|>" | "<|im_end|>")
+        )
+    }
 }
 
 fn split_gpt2_pieces(text: &str) -> Vec<&str> {
@@ -1365,37 +1541,211 @@ impl QwenScratchBuffers {
     }
 }
 
+pub const DEFAULT_SESSION_RING_CAP: usize = 256;
+pub const MAX_CONCURRENT_KV_SESSIONS: usize = 4;
+pub const SESSION_IDLE_TTL_SECS: u64 = 60;
+pub const DEFAULT_SPLIT_FWHT_BETA: f32 = 0.60;
+const LOCAL_CLI_SESSION_ID: &str = "__local_cli__";
+
+/// Layer-range loading policy (`--layers auto | 0..24 | 6..18`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LayerSliceSpec {
+    Auto,
+    Range { start: usize, end: usize },
+}
+
+impl LayerSliceSpec {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let t = raw.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        let (a_str, b_str) = t
+            .split_once("..")
+            .or_else(|| t.split_once('-'))
+            .ok_or_else(|| {
+                format!("invalid --layers '{raw}' (expected 'auto' or 'START..END', e.g. '0..12')")
+            })?;
+        let start: usize = a_str
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid layer start in '{raw}'"))?;
+        let end: usize = b_str
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid layer end in '{raw}'"))?;
+        if start >= end || end > MAX_DYNAMIC_MODEL_LAYERS {
+            return Err(format!(
+                "invalid layer range {start}..{end} (require start < end <= {MAX_DYNAMIC_MODEL_LAYERS})"
+            ));
+        }
+        Ok(Self::Range { start, end })
+    }
+}
+
+/// Derives the canonical platform-agnostic `model_id` (e.g. `"qwen2.5-coder-0.5b"`) from `manifest.json`.
+pub fn canonical_model_id_from_source(source_gguf: &str) -> String {
+    let low = source_gguf.trim().to_ascii_lowercase();
+    if low.contains("qwen2.5-coder-0.5b") || low.is_empty() || low.contains("qwen2.5-coder") {
+        if low.contains("1.5b") {
+            "qwen2.5-coder-1.5b".to_string()
+        } else if low.contains("3b") {
+            "qwen2.5-coder-3b".to_string()
+        } else if low.contains("7b") {
+            "qwen2.5-coder-7b".to_string()
+        } else if low.contains("14b") {
+            "qwen2.5-coder-14b".to_string()
+        } else {
+            "qwen2.5-coder-0.5b".to_string()
+        }
+    } else {
+        low.trim_end_matches(".gguf").to_string()
+    }
+}
+
 #[derive(Deserialize)]
+struct OptionalLocalShardEntry {
+    filename: String,
+    byte_size: u64,
+    blake3: String,
+}
+
+#[derive(Deserialize, Default)]
 struct OptionalLocalManifest {
     #[serde(default)]
+    source_gguf: Option<String>,
+    #[serde(default)]
     config: Option<OptionalManifestConfig>,
+    #[serde(default)]
+    shards: Vec<OptionalLocalShardEntry>,
 }
 
 #[derive(Deserialize)]
 struct OptionalManifestConfig {
     #[serde(default)]
     num_layers: Option<usize>,
+    #[serde(default)]
+    eos_token_id: Option<u32>,
+}
+
+/// Per-request isolated KV-cache, FWHT error-feedback state, and streaming BLAKE3 I/O commitments.
+struct KvSessionEntry {
+    k_caches: Vec<Vec<u16>>,
+    v_caches: Vec<Vec<u16>>,
+    out_codec: FwhtErrorFeedbackCodec,
+    input_hasher: Blake3Streamer,
+    output_hasher: Blake3Streamer,
+    next_pos: usize,
+    last_active: Instant,
+}
+
+impl KvSessionEntry {
+    fn new(num_hosted_layers: usize, ring_cap: usize, kv_dim: usize, hidden_size: usize) -> Self {
+        Self {
+            k_caches: vec![vec![0u16; ring_cap * kv_dim]; num_hosted_layers],
+            v_caches: vec![vec![0u16; ring_cap * kv_dim]; num_hosted_layers],
+            out_codec: FwhtErrorFeedbackCodec::new(hidden_size, DEFAULT_SPLIT_FWHT_BETA),
+            input_hasher: Blake3Streamer::new(),
+            output_hasher: Blake3Streamer::new(),
+            next_pos: 0,
+            last_active: Instant::now(),
+        }
+    }
+
+    fn reset(&mut self, hidden_size: usize) {
+        for k in &mut self.k_caches {
+            k.fill(0);
+        }
+        for v in &mut self.v_caches {
+            v.fill(0);
+        }
+        self.out_codec = FwhtErrorFeedbackCodec::new(hidden_size, DEFAULT_SPLIT_FWHT_BETA);
+        self.input_hasher = Blake3Streamer::new();
+        self.output_hasher = Blake3Streamer::new();
+        self.next_pos = 0;
+        self.last_active = Instant::now();
+    }
+}
+
+pub enum StageInputTokensOrHidden<'a> {
+    Tokens(&'a [u32]),
+    FwhtWireBytes {
+        concat_bytes: &'a [u8],
+        batch_len: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum StageOutputAction {
+    EmitFwhtPackets { quant_bits: QuantBits },
+    PrefillKvOnly,
+    SampleNextToken { temperature: f32, seed: u64 },
+}
+
+#[derive(Clone, Debug)]
+pub struct StageBatchExecutionOutput {
+    pub fwht_wire_bytes: Vec<u8>,
+    pub packet_wire_len: usize,
+    pub sampled_token_id: Option<u32>,
+    pub is_eos: bool,
+    pub cumulative_input_blake3: String,
+    pub cumulative_output_blake3: String,
 }
 
 /// Multi-threaded native Linux Qwen/Transformer runtime backed by a `PersistentWorkerPool`,
-/// pre-allocated scratch buffers, dynamic multi-model layer discovery (0.5B..32B+), and
+/// pre-allocated scratch buffers, bounded layer-slice loading (`0..24` or `start..end`),
+/// bounded session-keyed KV-cache isolation (`max_sessions = 4`, `ring_cap = 256`), and
 /// `LinuxHardwareSupervisor` RAM/thermal enforcement.
 pub struct MultiThreadQwenEngine {
-    embeddings: QwenEmbeddings,
+    model_id: String,
+    total_model_layers: usize,
+    hosted_layer_start: usize,
+    hosted_layer_end: usize,
+    eos_token_id: u32,
+    embeddings: Option<QwenEmbeddings>,
     layers: Vec<QwenLayerWeights>,
     lm_heads: Vec<PartitionedLmHead>,
-    pub tokenizer: QwenBpeTokenizer,
+    pub tokenizer: Option<QwenBpeTokenizer>,
     ring_cap: usize,
-    k_caches: Vec<Vec<u16>>,
-    v_caches: Vec<Vec<u16>>,
+    max_sessions: usize,
+    sessions: HashMap<String, KvSessionEntry>,
     scratch: QwenScratchBuffers,
     pool: PersistentWorkerPool,
     _ram_lease: Option<ResidentLease>,
 }
 
+fn read_and_verify_shard_file(
+    shards_dir: &Path,
+    filename: &str,
+    manifest_hashes: &HashMap<String, (u64, String)>,
+) -> Result<Vec<u8>, String> {
+    let path = shards_dir.join(filename);
+    let bytes = fs::read(&path).map_err(|e| format!("read {filename}: {e}"))?;
+    if let Some((exp_len, exp_b3)) = manifest_hashes.get(filename) {
+        if (bytes.len() as u64) != *exp_len {
+            return Err(format!(
+                "shard integrity failure on {filename}: expected {exp_len} B, got {} B",
+                bytes.len()
+            ));
+        }
+        let actual_b3 = blake3_hash_hex(&bytes);
+        if !constant_time_eq(actual_b3.as_bytes(), exp_b3.as_bytes()) {
+            return Err(format!(
+                "BLAKE3 integrity violation on {filename}: expected {exp_b3}, got {actual_b3}"
+            ));
+        }
+    }
+    Ok(bytes)
+}
+
 impl MultiThreadQwenEngine {
     pub fn load_from_shards_dir(shards_dir: &Path, ring_cap: usize) -> Result<Self, String> {
-        Self::load_from_shards_dir_supervised(shards_dir, ring_cap, None)
+        Self::load_slice_from_shards_dir_supervised(
+            shards_dir,
+            LayerSliceSpec::Auto,
+            ring_cap,
+            None,
+        )
     }
 
     pub fn load_from_shards_dir_supervised(
@@ -1403,93 +1753,226 @@ impl MultiThreadQwenEngine {
         ring_cap: usize,
         supervisor: Option<&LinuxHardwareSupervisor>,
     ) -> Result<Self, String> {
-        let expected_layers_hint = fs::read_to_string(shards_dir.join("manifest.json"))
+        Self::load_slice_from_shards_dir_supervised(
+            shards_dir,
+            LayerSliceSpec::Auto,
+            ring_cap,
+            supervisor,
+        )
+    }
+
+    pub fn load_slice_from_shards_dir_supervised(
+        shards_dir: &Path,
+        slice_spec: LayerSliceSpec,
+        ring_cap: usize,
+        supervisor: Option<&LinuxHardwareSupervisor>,
+    ) -> Result<Self, String> {
+        let manifest_opt = fs::read_to_string(shards_dir.join("manifest.json"))
             .ok()
-            .and_then(|s| serde_json::from_str::<OptionalLocalManifest>(&s).ok())
-            .and_then(|m| m.config)
+            .and_then(|s| serde_json::from_str::<OptionalLocalManifest>(&s).ok());
+
+        let mut manifest_hashes: HashMap<String, (u64, String)> = HashMap::new();
+        if let Some(ref m) = manifest_opt {
+            for s in &m.shards {
+                manifest_hashes.insert(
+                    s.filename.clone(),
+                    (s.byte_size, s.blake3.trim().to_ascii_lowercase()),
+                );
+            }
+        }
+
+        let model_id = manifest_opt
+            .as_ref()
+            .and_then(|m| m.source_gguf.as_deref())
+            .map(canonical_model_id_from_source)
+            .unwrap_or_else(|| "qwen2.5-coder-0.5b".to_string());
+
+        let manifest_num_layers = manifest_opt
+            .as_ref()
+            .and_then(|m| m.config.as_ref())
             .and_then(|c| c.num_layers);
 
-        let max_scan_layers = expected_layers_hint
-            .unwrap_or(MAX_DYNAMIC_MODEL_LAYERS)
-            .clamp(1, MAX_DYNAMIC_MODEL_LAYERS);
+        let manifest_eos = manifest_opt
+            .as_ref()
+            .and_then(|m| m.config.as_ref())
+            .and_then(|c| c.eos_token_id)
+            .unwrap_or(151_645);
 
-        // Pre-scan byte sizes BEFORE loading into RAM so `ResidentMemoryMeter` prevents OOM!
-        let mut total_disk_bytes = fs::metadata(shards_dir.join("embed_tokens.bin"))
-            .map_err(|e| format!("missing embed_tokens.bin in {}: {e}", shards_dir.display()))?
-            .len();
-
-        let mut layer_paths = Vec::new();
-        for l in 0..max_scan_layers {
-            let fname = format!("layer_{l:02}.bin");
-            let p = shards_dir.join(&fname);
-            if !p.exists() {
-                if l == 0 {
-                    return Err(format!("missing layer_00.bin in {}", shards_dir.display()));
+        let total_model_layers = if let Some(nl) = manifest_num_layers {
+            nl.clamp(1, MAX_DYNAMIC_MODEL_LAYERS)
+        } else {
+            let mut max_seen = 0usize;
+            for l in 0..MAX_DYNAMIC_MODEL_LAYERS {
+                if shards_dir.join(format!("layer_{l:02}.bin")).exists() {
+                    max_seen = l + 1;
+                } else if max_seen > 0 {
+                    break;
                 }
-                if let Some(exp) = expected_layers_hint {
-                    if l < exp {
-                        return Err(format!(
-                            "incomplete shard set: manifest specifies {exp} layers, but {fname} is missing"
-                        ));
+            }
+            if max_seen == 0 {
+                return Err(format!(
+                    "no layer_XX.bin shard files found in {}",
+                    shards_dir.display()
+                ));
+            }
+            max_seen
+        };
+
+        let (hosted_layer_start, hosted_layer_end) = match slice_spec {
+            LayerSliceSpec::Range { start, end } => {
+                if start >= end || end > total_model_layers {
+                    return Err(format!(
+                        "requested layer slice {start}..{end} out of bounds for model with {total_model_layers} layers"
+                    ));
+                }
+                (start, end)
+            }
+            LayerSliceSpec::Auto => {
+                // Auto-discover contiguous layer files present on disk
+                let mut first_present = None;
+                let mut end_present = 0usize;
+                for l in 0..total_model_layers {
+                    let exists = shards_dir.join(format!("layer_{l:02}.bin")).exists();
+                    if exists {
+                        if first_present.is_none() {
+                            first_present = Some(l);
+                        }
+                        end_present = l + 1;
+                    } else if first_present.is_some() {
+                        break;
                     }
                 }
-                break;
+                let Some(s) = first_present else {
+                    return Err(format!(
+                        "no layer_XX.bin shards present in {}",
+                        shards_dir.display()
+                    ));
+                };
+                if manifest_num_layers.is_some()
+                    && s == 0
+                    && end_present < total_model_layers
+                    && shards_dir.join("embed_tokens.bin").exists()
+                    && shards_dir.join("norm_lm_head_part0.bin").exists()
+                {
+                    return Err(format!(
+                        "incomplete shard set: manifest specifies {total_model_layers} layers, but layer_{end_present:02}.bin is missing"
+                    ));
+                }
+                (s, end_present)
             }
-            total_disk_bytes = total_disk_bytes
-                .saturating_add(fs::metadata(&p).map(|m| m.len()).unwrap_or(0));
-            layer_paths.push((fname, p));
+        };
+
+        let need_embed = hosted_layer_start == 0;
+        let need_lm_head = hosted_layer_end == total_model_layers;
+
+        // Pre-scan byte sizes of ONLY the required slice shards BEFORE allocating RAM!
+        let mut total_disk_bytes = 0u64;
+        if need_embed {
+            let p = shards_dir.join("embed_tokens.bin");
+            total_disk_bytes = total_disk_bytes.saturating_add(
+                fs::metadata(&p)
+                    .map_err(|e| format!("missing embed_tokens.bin for stage-0 slice: {e}"))?
+                    .len(),
+            );
         }
 
-        let mut lm_head_paths = Vec::new();
-        for part in 0..MAX_DYNAMIC_LMHEAD_PARTS {
-            let fname = format!("norm_lm_head_part{part}.bin");
+        let mut layer_filenames = Vec::with_capacity(hosted_layer_end - hosted_layer_start);
+        for l in hosted_layer_start..hosted_layer_end {
+            let fname = format!("layer_{l:02}.bin");
             let p = shards_dir.join(&fname);
-            if !p.exists() {
-                break;
-            }
-            total_disk_bytes = total_disk_bytes
-                .saturating_add(fs::metadata(&p).map(|m| m.len()).unwrap_or(0));
-            lm_head_paths.push((fname, p));
+            let meta = fs::metadata(&p)
+                .map_err(|e| format!("missing {fname} in {}: {e}", shards_dir.display()))?;
+            total_disk_bytes = total_disk_bytes.saturating_add(meta.len());
+            layer_filenames.push((l, fname));
         }
-        if lm_head_paths.is_empty() {
-            return Err("no norm_lm_head_part*.bin files found in shards directory".to_string());
+
+        let mut lm_head_filenames = Vec::new();
+        if need_lm_head {
+            for part in 0..MAX_DYNAMIC_LMHEAD_PARTS {
+                let fname = format!("norm_lm_head_part{part}.bin");
+                let p = shards_dir.join(&fname);
+                if !p.exists() {
+                    break;
+                }
+                total_disk_bytes = total_disk_bytes
+                    .saturating_add(fs::metadata(&p).map(|m| m.len()).unwrap_or(0));
+                lm_head_filenames.push(fname);
+            }
+            if lm_head_filenames.is_empty() {
+                return Err(
+                    "no norm_lm_head_part*.bin files found for final-stage slice".to_string(),
+                );
+            }
+            let tok_p = shards_dir.join("tokenizer.json");
+            total_disk_bytes = total_disk_bytes.saturating_add(
+                fs::metadata(&tok_p)
+                    .map_err(|e| format!("missing tokenizer.json for final-stage slice: {e}"))?
+                    .len(),
+            );
         }
 
         let cap = ring_cap.max(64);
-        // Reserve shard bytes + ~32 MiB KV/scratch allowance inside `ResidentMemoryMeter`
+        let slice_layers_count = hosted_layer_end - hosted_layer_start;
+        // Reserve exact slice shard bytes + bounded 4-session KV-cache pool + scratch buffers
+        let kv_pool_est = MAX_CONCURRENT_KV_SESSIONS
+            .saturating_mul(slice_layers_count)
+            .saturating_mul(2)
+            .saturating_mul(cap)
+            .saturating_mul(256)
+            .saturating_mul(2);
         let ram_lease = if let Some(sup) = supervisor {
             let meter = sup.memory_meter();
-            let est_bytes = (total_disk_bytes as usize).saturating_add(32 * 1024 * 1024);
+            let est_bytes = (total_disk_bytes as usize)
+                .saturating_add(kv_pool_est)
+                .saturating_add(4 * 1024 * 1024);
             Some(meter.try_acquire(est_bytes)?)
         } else {
             None
         };
 
-        let emb_bytes = fs::read(shards_dir.join("embed_tokens.bin"))
-            .map_err(|e| format!("read embed_tokens.bin: {e}"))?;
-        let embeddings = QwenEmbeddings::from_shard_bytes(emb_bytes)?;
+        let embeddings = if need_embed {
+            let emb_bytes =
+                read_and_verify_shard_file(shards_dir, "embed_tokens.bin", &manifest_hashes)?;
+            Some(QwenEmbeddings::from_shard_bytes(emb_bytes)?)
+        } else {
+            None
+        };
 
-        let mut layers = Vec::with_capacity(layer_paths.len());
-        for (fname, p) in layer_paths {
-            let lb = fs::read(&p).map_err(|e| format!("read {fname}: {e}"))?;
-            layers.push(QwenLayerWeights::from_shard_bytes(lb)?);
+        let mut layers = Vec::with_capacity(layer_filenames.len());
+        for (expected_l, fname) in layer_filenames {
+            let lb = read_and_verify_shard_file(shards_dir, &fname, &manifest_hashes)?;
+            let parsed = QwenLayerWeights::from_shard_bytes(lb)?;
+            if parsed.layer_index != expected_l {
+                return Err(format!(
+                    "layer index mismatch in {fname}: header has {}, expected {expected_l}",
+                    parsed.layer_index
+                ));
+            }
+            layers.push(parsed);
         }
 
-        let mut lm_heads = Vec::with_capacity(lm_head_paths.len());
-        for (fname, p) in lm_head_paths {
-            let pb = fs::read(&p).map_err(|e| format!("read {fname}: {e}"))?;
-            lm_heads.push(PartitionedLmHead::from_shard_bytes(pb)?);
-        }
+        let (lm_heads, tokenizer) = if need_lm_head {
+            let mut heads = Vec::with_capacity(lm_head_filenames.len());
+            for fname in lm_head_filenames {
+                let pb = read_and_verify_shard_file(shards_dir, &fname, &manifest_hashes)?;
+                heads.push(PartitionedLmHead::from_shard_bytes(pb)?);
+            }
+            let tok_bytes =
+                read_and_verify_shard_file(shards_dir, "tokenizer.json", &manifest_hashes)?;
+            let tok = QwenBpeTokenizer::from_json_bytes(&tok_bytes)?;
+            (heads, Some(tok))
+        } else {
+            (Vec::new(), None)
+        };
 
-        let tok_bytes = fs::read(shards_dir.join("tokenizer.json"))
-            .map_err(|e| format!("missing tokenizer.json: {e}"))?;
-        let tokenizer = QwenBpeTokenizer::from_json_bytes(&tok_bytes)?;
+        let eos_token_id = tokenizer
+            .as_ref()
+            .map(|t| t.eos_token_id)
+            .unwrap_or(manifest_eos);
 
         let hidden = layers[0].hidden_size;
         let inter = layers[0].intermediate_size;
         let kv_dim = layers[0].num_kv_heads * layers[0].head_dim;
-        let k_caches = vec![vec![0u16; cap * kv_dim]; layers.len()];
-        let v_caches = vec![vec![0u16; cap * kv_dim]; layers.len()];
         let scratch = QwenScratchBuffers::new(hidden, inter, kv_dim, cap);
 
         let (threads, pins, nice_inc) = if let Some(sup) = supervisor {
@@ -1511,21 +1994,107 @@ impl MultiThreadQwenEngine {
         let pool = PersistentWorkerPool::new(threads, pins, nice_inc);
 
         Ok(Self {
+            model_id,
+            total_model_layers,
+            hosted_layer_start,
+            hosted_layer_end,
+            eos_token_id,
             embeddings,
             layers,
             lm_heads,
             tokenizer,
             ring_cap: cap,
-            k_caches,
-            v_caches,
+            max_sessions: MAX_CONCURRENT_KV_SESSIONS,
+            sessions: HashMap::with_capacity(MAX_CONCURRENT_KV_SESSIONS),
             scratch,
             pool,
             _ram_lease: ram_lease,
         })
     }
 
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    pub fn total_model_layers(&self) -> usize {
+        self.total_model_layers
+    }
+
+    pub fn hosted_layer_start(&self) -> usize {
+        self.hosted_layer_start
+    }
+
+    pub fn hosted_layer_end(&self) -> usize {
+        self.hosted_layer_end
+    }
+
+    pub fn has_embeddings(&self) -> bool {
+        self.embeddings.is_some()
+    }
+
+    pub fn has_lm_head(&self) -> bool {
+        !self.lm_heads.is_empty() && self.tokenizer.is_some()
+    }
+
+    pub fn ring_cap(&self) -> usize {
+        self.ring_cap
+    }
+
+    pub fn active_threads(&self) -> usize {
+        self.pool.num_threads()
+    }
+
+    pub fn pool_schedule_snapshot(&self) -> (usize, Vec<usize>, i32) {
+        self.pool.schedule_snapshot()
+    }
+
+    pub fn active_session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
     pub fn num_layers(&self) -> usize {
         self.layers.len()
+    }
+
+    pub fn release_session(&mut self, request_id: &str) -> bool {
+        self.sessions.remove(request_id).is_some()
+    }
+
+    fn evict_stale_sessions(&mut self) {
+        let ttl = Duration::from_secs(SESSION_IDLE_TTL_SECS);
+        self.sessions.retain(|_, s| s.last_active.elapsed() <= ttl);
+    }
+
+    fn ensure_session_slot(&mut self, request_id: &str, reset_to_zero: bool) {
+        self.evict_stale_sessions();
+        let hidden = self.layers[0].hidden_size;
+        let kv_dim = self.layers[0].num_kv_heads * self.layers[0].head_dim;
+        let num_hosted = self.layers.len();
+
+        if let Some(existing) = self.sessions.get_mut(request_id) {
+            if reset_to_zero {
+                existing.reset(hidden);
+            } else {
+                existing.last_active = Instant::now();
+            }
+            return;
+        }
+
+        if self.sessions.len() >= self.max_sessions {
+            if let Some(oldest_key) = self
+                .sessions
+                .iter()
+                .min_by_key(|(_, v)| v.last_active)
+                .map(|(k, _)| k.clone())
+            {
+                self.sessions.remove(&oldest_key);
+            }
+        }
+
+        self.sessions.insert(
+            request_id.to_string(),
+            KvSessionEntry::new(num_hosted, self.ring_cap, kv_dim, hidden),
+        );
     }
 
     pub fn ensure_pool_threads(&mut self, num_threads: usize, pin_cpus: &[usize], nice_inc: i32) {
@@ -1535,82 +2104,89 @@ impl MultiThreadQwenEngine {
         }
     }
 
-    /// Runs all transformer layers `0..num_layers` with zero heap allocations and without running
-    /// the 151,936-row `lm_head` (saving ~50% FLOPs during prompt prefill!).
-    pub fn forward_hidden_only(&mut self, token_id: u32, pos: usize) {
-        let hidden = self.layers[0].hidden_size;
-        let inter = self.layers[0].intermediate_size;
-        let kv_dim = self.layers[0].num_kv_heads * self.layers[0].head_dim;
+    #[allow(clippy::too_many_arguments)]
+    fn forward_layers_on_h_buf(
+        layers: &[QwenLayerWeights],
+        local_start: usize,
+        local_end: usize,
+        pos: usize,
+        ring_cap: usize,
+        k_caches: &mut [Vec<u16>],
+        v_caches: &mut [Vec<u16>],
+        scratch: &mut QwenScratchBuffers,
+        pool: &PersistentWorkerPool,
+    ) {
+        let hidden = layers[0].hidden_size;
+        let inter = layers[0].intermediate_size;
+        let kv_dim = layers[0].num_kv_heads * layers[0].head_dim;
 
-        self.embeddings
-            .embed_token_into(token_id, &mut self.scratch.h_buf);
-
-        for (l_idx, layer) in self.layers.iter().enumerate() {
+        for l_idx in local_start..local_end {
+            let layer = &layers[l_idx];
             rms_norm_into(
-                &self.scratch.h_buf,
+                &scratch.h_buf,
                 &layer.attn_norm,
                 layer.rms_norm_eps,
-                &mut self.scratch.norm_buf,
+                &mut scratch.norm_buf,
             );
 
-            self.pool.execute_matvec(
+            pool.execute_matvec(
                 &layer.attn_q_w,
                 &layer.blob,
-                &self.scratch.norm_buf,
+                &scratch.norm_buf,
                 Some(&layer.attn_q_bias),
-                &mut self.scratch.q_buf,
+                &mut scratch.q_buf,
             );
-            self.pool.execute_matvec(
+            pool.execute_matvec(
                 &layer.attn_k_w,
                 &layer.blob,
-                &self.scratch.norm_buf,
+                &scratch.norm_buf,
                 Some(&layer.attn_k_bias),
-                &mut self.scratch.k_buf,
+                &mut scratch.k_buf,
             );
-            self.pool.execute_matvec(
+            pool.execute_matvec(
                 &layer.attn_v_w,
                 &layer.blob,
-                &self.scratch.norm_buf,
+                &scratch.norm_buf,
                 Some(&layer.attn_v_bias),
-                &mut self.scratch.v_buf,
+                &mut scratch.v_buf,
             );
 
             apply_rope(
-                &mut self.scratch.q_buf,
+                &mut scratch.q_buf,
                 layer.num_q_heads,
                 layer.head_dim,
                 pos,
                 &layer.rope_inv_freq,
             );
             apply_rope(
-                &mut self.scratch.k_buf,
+                &mut scratch.k_buf,
                 layer.num_kv_heads,
                 layer.head_dim,
                 pos,
                 &layer.rope_inv_freq,
             );
 
-            let slot = (pos % self.ring_cap) * kv_dim;
+            let slot = (pos % ring_cap) * kv_dim;
             for i in 0..kv_dim {
-                self.k_caches[l_idx][slot + i] = f32_to_f16_bits(self.scratch.k_buf[i]);
-                self.v_caches[l_idx][slot + i] = f32_to_f16_bits(self.scratch.v_buf[i]);
+                k_caches[l_idx][slot + i] = f32_to_f16_bits(scratch.k_buf[i]);
+                v_caches[l_idx][slot + i] = f32_to_f16_bits(scratch.v_buf[i]);
             }
 
             let q_per_kv = (layer.num_q_heads / layer.num_kv_heads.max(1)).max(1);
             let hd = layer.head_dim;
             let scale = 1.0 / (hd as f32).sqrt();
-            let win_start = (pos + 1).saturating_sub(self.ring_cap);
+            let win_start = (pos + 1).saturating_sub(ring_cap);
             let win_len = (pos + 1) - win_start;
 
             for qh in 0..layer.num_q_heads {
                 let kvh = (qh / q_per_kv).min(layer.num_kv_heads - 1);
-                let q_head = &self.scratch.q_buf[qh * hd..(qh + 1) * hd];
+                let q_head = &scratch.q_buf[qh * hd..(qh + 1) * hd];
                 let kv_off = kvh * hd;
 
                 let mut max_s = f32::NEG_INFINITY;
-                for (si, score_slot) in self.scratch.scores[..win_len].iter_mut().enumerate() {
-                    let sb = ((win_start + si) % self.ring_cap) * kv_dim + kv_off;
-                    let ks = &self.k_caches[l_idx][sb..sb + hd];
+                for (si, score_slot) in scratch.scores[..win_len].iter_mut().enumerate() {
+                    let sb = ((win_start + si) % ring_cap) * kv_dim + kv_off;
+                    let ks = &k_caches[l_idx][sb..sb + hd];
                     let mut dot = 0.0f32;
                     for d in 0..hd {
                         dot += q_head[d] * f16_bits_to_f32(ks[d]);
@@ -1622,70 +2198,355 @@ impl MultiThreadQwenEngine {
                     }
                 }
                 let mut sum_e = 0.0f32;
-                for score_slot in &mut self.scratch.scores[..win_len] {
+                for score_slot in &mut scratch.scores[..win_len] {
                     let w = (*score_slot - max_s).exp();
                     *score_slot = w;
                     sum_e += w;
                 }
                 let inv_e = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 };
-                let out_h = &mut self.scratch.attn_concat[qh * hd..(qh + 1) * hd];
+                let out_h = &mut scratch.attn_concat[qh * hd..(qh + 1) * hd];
                 out_h.fill(0.0);
-                for (si, &sc_val) in self.scratch.scores[..win_len].iter().enumerate() {
+                for (si, &sc_val) in scratch.scores[..win_len].iter().enumerate() {
                     let prob = sc_val * inv_e;
-                    let sb = ((win_start + si) % self.ring_cap) * kv_dim + kv_off;
-                    let vs = &self.v_caches[l_idx][sb..sb + hd];
+                    let sb = ((win_start + si) % ring_cap) * kv_dim + kv_off;
+                    let vs = &v_caches[l_idx][sb..sb + hd];
                     for d in 0..hd {
                         out_h[d] += prob * f16_bits_to_f32(vs[d]);
                     }
                 }
             }
 
-            self.pool.execute_matvec(
+            pool.execute_matvec(
                 &layer.attn_out_w,
                 &layer.blob,
-                &self.scratch.attn_concat,
+                &scratch.attn_concat,
                 None,
-                &mut self.scratch.attn_proj,
+                &mut scratch.attn_proj,
             );
             for i in 0..hidden {
-                self.scratch.h_buf[i] += self.scratch.attn_proj[i];
+                scratch.h_buf[i] += scratch.attn_proj[i];
             }
 
             rms_norm_into(
-                &self.scratch.h_buf,
+                &scratch.h_buf,
                 &layer.ffn_norm,
                 layer.rms_norm_eps,
-                &mut self.scratch.norm_buf,
+                &mut scratch.norm_buf,
             );
-            self.pool.execute_matvec(
+            pool.execute_matvec(
                 &layer.ffn_gate_w,
                 &layer.blob,
-                &self.scratch.norm_buf,
+                &scratch.norm_buf,
                 None,
-                &mut self.scratch.gate_buf,
+                &mut scratch.gate_buf,
             );
-            self.pool.execute_matvec(
+            pool.execute_matvec(
                 &layer.ffn_up_w,
                 &layer.blob,
-                &self.scratch.norm_buf,
+                &scratch.norm_buf,
                 None,
-                &mut self.scratch.up_buf,
+                &mut scratch.up_buf,
             );
             for r in 0..inter {
-                let g = self.scratch.gate_buf[r];
-                self.scratch.gate_buf[r] = (g / (1.0 + (-g).exp())) * self.scratch.up_buf[r];
+                let g = scratch.gate_buf[r];
+                scratch.gate_buf[r] = (g / (1.0 + (-g).exp())) * scratch.up_buf[r];
             }
-            self.pool.execute_matvec(
+            pool.execute_matvec(
                 &layer.ffn_down_w,
                 &layer.blob,
-                &self.scratch.gate_buf,
+                &scratch.gate_buf,
                 None,
-                &mut self.scratch.mlp_down,
+                &mut scratch.mlp_down,
             );
             for i in 0..hidden {
-                self.scratch.h_buf[i] += self.scratch.mlp_down[i];
+                scratch.h_buf[i] += scratch.mlp_down[i];
             }
         }
+    }
+
+    pub fn sample_token_with_temperature(&mut self, temperature: f32, seed: u64) -> u32 {
+        if !temperature.is_finite() || temperature <= 1e-5 {
+            return self.sample_greedy_token();
+        }
+        const TOP_K: usize = 32;
+        const TOP_P: f32 = 0.90;
+        let temp = temperature.clamp(1e-4, 2.0);
+        let mut merged = Vec::with_capacity(TOP_K);
+        for part in &self.lm_heads {
+            let local = part.top_k_tokens_pooled(
+                &self.scratch.h_buf,
+                &mut self.scratch.lm_norm_buf,
+                &self.pool,
+                TOP_K,
+            );
+            for (tid, lgt) in local {
+                push_topk_candidate(&mut merged, TOP_K, tid, lgt);
+            }
+        }
+        merged.sort_by(|a, b| b.1.total_cmp(&a.1));
+        if merged.is_empty() {
+            return 0;
+        }
+        let max_logit = merged[0].1;
+        let mut weights = Vec::with_capacity(merged.len());
+        let mut sum_w = 0.0f32;
+        for &(_, lgt) in &merged {
+            let w = ((lgt - max_logit) / temp).exp();
+            weights.push(w);
+            sum_w += w;
+        }
+        if sum_w <= 0.0 || !sum_w.is_finite() {
+            return merged[0].0;
+        }
+        let mut cum = 0.0f32;
+        let mut kept = 0usize;
+        for &w in &weights {
+            cum += w / sum_w;
+            kept += 1;
+            if cum >= TOP_P {
+                break;
+            }
+        }
+        let kept = kept.clamp(1, merged.len());
+        let kept_sum: f32 = weights[..kept].iter().sum();
+        let mut rng = DeterministicRng::new(if seed == 0 { 0xAE74_2026 } else { seed });
+        let draw = rng.next_f32() * kept_sum;
+        let mut acc = 0.0f32;
+        for i in 0..kept {
+            acc += weights[i];
+            if draw <= acc {
+                return merged[i].0;
+            }
+        }
+        merged[0].0
+    }
+
+    /// Executes a micro-batch of tokens or 4-bit/6-bit FWHT hidden-state packets across
+    /// `layer_start..layer_end` for `request_id` using the session-isolated KV-cache pool
+    /// and `PersistentWorkerPool`, skipping `lm_head` on all prefill tokens except the final token.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_stage_step_batch(
+        &mut self,
+        request_id: &str,
+        layer_start: usize,
+        layer_end: usize,
+        start_pos: usize,
+        input: StageInputTokensOrHidden<'_>,
+        output_action: StageOutputAction,
+        mut supervisor: Option<&mut LinuxHardwareSupervisor>,
+    ) -> Result<StageBatchExecutionOutput, String> {
+        if request_id.trim().is_empty() || request_id.len() > 96 {
+            return Err("invalid request_id".to_string());
+        }
+        if layer_start >= layer_end
+            || layer_start < self.hosted_layer_start
+            || layer_end > self.hosted_layer_end
+        {
+            return Err(format!(
+                "requested stage {layer_start}..{layer_end} outside hosted layers {}..{}",
+                self.hosted_layer_start, self.hosted_layer_end
+            ));
+        }
+
+        if let Some(ref mut sup) = supervisor {
+            let verdict = sup.evaluate_cycle(false);
+            if !verdict.allow_compute {
+                return Err(format!(
+                    "hardware supervisor paused stage execution ({:?})",
+                    verdict.thermal_state
+                ));
+            }
+            self.ensure_pool_threads(
+                verdict.active_threads.max(1),
+                &sup.thread_plan.target_pin_cpus,
+                sup.thread_plan.nice_increment,
+            );
+        }
+
+        let batch_len = match &input {
+            StageInputTokensOrHidden::Tokens(tids) => {
+                if layer_start != 0 {
+                    return Err(format!(
+                        "Tokens input requires layer_start == 0, got {layer_start}"
+                    ));
+                }
+                if self.embeddings.is_none() {
+                    return Err("embed_tokens.bin not loaded on this node".to_string());
+                }
+                tids.len()
+            }
+            StageInputTokensOrHidden::FwhtWireBytes {
+                concat_bytes,
+                batch_len,
+            } => {
+                if layer_start == 0 {
+                    return Err("Stage 0 (layer_start == 0) requires Tokens input".to_string());
+                }
+                if *batch_len == 0 || !concat_bytes.len().is_multiple_of(*batch_len) {
+                    return Err("FWHT batch byte length not divisible by batch_len".to_string());
+                }
+                *batch_len
+            }
+        };
+
+        if batch_len == 0 || batch_len > 64 {
+            return Err(format!("invalid stage micro-batch length {batch_len}"));
+        }
+        if start_pos.saturating_add(batch_len) > self.ring_cap {
+            return Err(format!(
+                "context position {} exceeds session KV ring capacity {}",
+                start_pos + batch_len,
+                self.ring_cap
+            ));
+        }
+        if matches!(output_action, StageOutputAction::SampleNextToken { .. }) && self.lm_heads.is_empty()
+        {
+            return Err("norm_lm_head_part*.bin not loaded on this node".to_string());
+        }
+
+        self.ensure_session_slot(request_id, start_pos == 0);
+        let local_start = layer_start - self.hosted_layer_start;
+        let local_end = layer_end - self.hosted_layer_start;
+        let hidden = self.layers[0].hidden_size;
+
+        {
+            let sess = self
+                .sessions
+                .get_mut(request_id)
+                .ok_or_else(|| "session slot missing".to_string())?;
+            if sess.next_pos != start_pos {
+                return Err(format!(
+                    "out-of-order stage batch for {request_id}: expected start_pos={}, got {start_pos}",
+                    sess.next_pos
+                ));
+            }
+        }
+
+        let mut fwht_wire_bytes = Vec::new();
+        let mut packet_wire_len = 0usize;
+
+        for step_i in 0..batch_len {
+            let pos = start_pos + step_i;
+            match &input {
+                StageInputTokensOrHidden::Tokens(tids) => {
+                    let tid = tids[step_i];
+                    {
+                        let sess = self.sessions.get_mut(request_id).expect("session");
+                        sess.input_hasher.update(&tid.to_le_bytes());
+                    }
+                    self.embeddings
+                        .as_ref()
+                        .expect("embeddings checked")
+                        .embed_token_into(tid, &mut self.scratch.h_buf);
+                }
+                StageInputTokensOrHidden::FwhtWireBytes {
+                    concat_bytes,
+                    batch_len: bl,
+                } => {
+                    let stride = concat_bytes.len() / *bl;
+                    let pkt_slice = &concat_bytes[step_i * stride..(step_i + 1) * stride];
+                    let pkt = CompressedResidualPacket::from_wire_bytes(pkt_slice)
+                        .map_err(|e| format!("invalid FWHT packet at step {step_i}: {e}"))?;
+                    if pkt.orig_dim != hidden {
+                        return Err(format!(
+                            "FWHT packet dim {} != model hidden_size {hidden}",
+                            pkt.orig_dim
+                        ));
+                    }
+                    {
+                        let sess = self.sessions.get_mut(request_id).expect("session");
+                        sess.input_hasher.update(pkt_slice);
+                    }
+                    let decoded = FwhtErrorFeedbackCodec::decode_residual(&pkt);
+                    self.scratch.h_buf[..hidden].copy_from_slice(&decoded);
+                }
+            }
+
+            {
+                let sess = self.sessions.get_mut(request_id).expect("session");
+                Self::forward_layers_on_h_buf(
+                    &self.layers,
+                    local_start,
+                    local_end,
+                    pos,
+                    self.ring_cap,
+                    &mut sess.k_caches,
+                    &mut sess.v_caches,
+                    &mut self.scratch,
+                    &self.pool,
+                );
+            }
+
+            if let StageOutputAction::EmitFwhtPackets { quant_bits } = output_action {
+                let sess = self.sessions.get_mut(request_id).expect("session");
+                let (pkt, _) = sess.out_codec.encode_residual(&self.scratch.h_buf, quant_bits);
+                let wire = pkt.to_wire_bytes();
+                packet_wire_len = wire.len();
+                sess.output_hasher.update(&wire);
+                fwht_wire_bytes.extend_from_slice(&wire);
+            }
+        }
+
+        let mut sampled_token_id = None;
+        let mut is_eos = false;
+        if let StageOutputAction::SampleNextToken { temperature, seed } = output_action {
+            let step_seed = seed ^ ((start_pos + batch_len) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let tok = self.sample_token_with_temperature(temperature, step_seed);
+            is_eos = self
+                .tokenizer
+                .as_ref()
+                .map(|t| t.is_stop_token(tok))
+                .unwrap_or(tok == self.eos_token_id);
+            let sess = self.sessions.get_mut(request_id).expect("session");
+            sess.output_hasher.update(&tok.to_le_bytes());
+            sampled_token_id = Some(tok);
+        }
+
+        let (cumulative_input_blake3, cumulative_output_blake3) = {
+            let sess = self.sessions.get_mut(request_id).expect("session");
+            sess.next_pos = start_pos + batch_len;
+            sess.last_active = Instant::now();
+            (
+                sess.input_hasher.clone().finalize_hex(),
+                sess.output_hasher.clone().finalize_hex(),
+            )
+        };
+
+        Ok(StageBatchExecutionOutput {
+            fwht_wire_bytes,
+            packet_wire_len,
+            sampled_token_id,
+            is_eos,
+            cumulative_input_blake3,
+            cumulative_output_blake3,
+        })
+    }
+
+    /// Runs all hosted transformer layers `0..num_layers` on the local CLI session with zero heap
+    /// allocations and without running the 151,936-row `lm_head` (saving ~50% FLOPs during prefill!).
+    pub fn forward_hidden_only(&mut self, token_id: u32, pos: usize) {
+        self.ensure_session_slot(LOCAL_CLI_SESSION_ID, pos == 0);
+        if let Some(ref emb) = self.embeddings {
+            emb.embed_token_into(token_id, &mut self.scratch.h_buf);
+        }
+        let num_hosted = self.layers.len();
+        let sess = self
+            .sessions
+            .get_mut(LOCAL_CLI_SESSION_ID)
+            .expect("local cli session");
+        Self::forward_layers_on_h_buf(
+            &self.layers,
+            0,
+            num_hosted,
+            pos,
+            self.ring_cap,
+            &mut sess.k_caches,
+            &mut sess.v_caches,
+            &mut self.scratch,
+            &self.pool,
+        );
+        sess.next_pos = pos + 1;
+        sess.last_active = Instant::now();
     }
 
     pub fn sample_greedy_token(&mut self) -> u32 {
@@ -1727,7 +2588,17 @@ impl MultiThreadQwenEngine {
         num_threads: usize,
         mut supervisor: Option<&mut LinuxHardwareSupervisor>,
     ) -> Result<(String, usize, f64), String> {
-        let prompt_ids = self.tokenizer.encode(prompt);
+        if !self.has_embeddings() || !self.has_lm_head() || self.hosted_layer_start != 0 || self.hosted_layer_end != self.total_model_layers {
+            return Err(format!(
+                "local full generation requires full model shards (0..{}), currently hosting {}..{}",
+                self.total_model_layers, self.hosted_layer_start, self.hosted_layer_end
+            ));
+        }
+        let prompt_ids = self
+            .tokenizer
+            .as_ref()
+            .ok_or_else(|| "tokenizer not loaded".to_string())?
+            .encode(prompt);
         if prompt_ids.is_empty() {
             return Err("prompt produced zero BPE tokens".to_string());
         }
@@ -1758,11 +2629,19 @@ impl MultiThreadQwenEngine {
         let t_decode = Instant::now();
         let mut generated = Vec::with_capacity(max_new_tokens);
         for pos in (prompt_ids.len()..).take(max_new_tokens) {
-            if next_tok == self.tokenizer.eos_token_id {
+            let stop = self
+                .tokenizer
+                .as_ref()
+                .map(|t| t.is_stop_token(next_tok))
+                .unwrap_or(next_tok == self.eos_token_id);
+            if stop {
                 break;
             }
             let step_t0 = Instant::now();
             generated.push(next_tok);
+            if generated.len() >= max_new_tokens {
+                break;
+            }
             self.forward_hidden_only(next_tok, pos);
             next_tok = self.sample_greedy_token();
 
@@ -1782,11 +2661,13 @@ impl MultiThreadQwenEngine {
         }
         let elapsed_s = t_decode.elapsed().as_secs_f64().max(1e-6);
         let decode_tps = (generated.len() as f64) / elapsed_s;
-        Ok((
-            self.tokenizer.decode(&generated),
-            generated.len(),
-            decode_tps,
-        ))
+        let decoded_text = self
+            .tokenizer
+            .as_ref()
+            .map(|t| t.decode(&generated))
+            .unwrap_or_default();
+        let _ = self.release_session(LOCAL_CLI_SESSION_ID);
+        Ok((decoded_text, generated.len(), decode_tps))
     }
 }
 

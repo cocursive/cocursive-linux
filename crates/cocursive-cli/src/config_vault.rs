@@ -14,7 +14,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_LINUX_VERSION_CODE: u32 = 10;
+pub const CURRENT_LINUX_VERSION_CODE: u32 = 12;
 pub const CURRENT_LINUX_VERSION_NAME: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_SERVER_URL: &str = "https://cocursive.com";
 
@@ -103,6 +103,19 @@ impl NodePaths {
         let _ = enforce_dir_mode_0700(&self.data_dir);
         Ok(())
     }
+
+    /// Resolves the active verified shards directory, checking `<data_dir>/models/shards` first
+    /// and `<data_dir>/shards` as a fallback so both layouts auto-discover seamlessly.
+    pub fn effective_shards_dir(&self) -> PathBuf {
+        if self.shards_dir.join("manifest.json").exists() {
+            return self.shards_dir.clone();
+        }
+        let alt = self.data_dir.join("shards");
+        if alt.join("manifest.json").exists() {
+            return alt;
+        }
+        self.shards_dir.clone()
+    }
 }
 
 pub fn detect_default_node_name() -> String {
@@ -141,6 +154,20 @@ pub struct NodeConfig {
     pub max_temp_c: f32,
     pub proposals_per_thread: usize,
     pub trusted_manifest_pubkey_hex: String,
+    /// Layer-range slice policy (`"auto"` or `"START..END"`, e.g. `"0..24"` or `"0..12"`).
+    #[serde(default = "default_layers_spec")]
+    pub layers: String,
+    /// Platform power tier (`"backbone_24x7"` | `"docked_wifi_ac"` | `"battery_mobile"`).
+    #[serde(default = "default_power_tier")]
+    pub power_tier: String,
+}
+
+fn default_layers_spec() -> String {
+    "auto".to_string()
+}
+
+fn default_power_tier() -> String {
+    "backbone_24x7".to_string()
 }
 
 impl Default for NodeConfig {
@@ -158,6 +185,8 @@ impl Default for NodeConfig {
             max_temp_c: 0.0,
             proposals_per_thread: 16,
             trusted_manifest_pubkey_hex: String::new(),
+            layers: default_layers_spec(),
+            power_tier: default_power_tier(),
         }
     }
 }
@@ -224,7 +253,9 @@ impl NodeConfig {
              max_ram_mb = {}\n\
              max_temp_c = {:.1}\n\
              proposals_per_thread = {}\n\
-             trusted_manifest_pubkey_hex = \"{}\"\n",
+             trusted_manifest_pubkey_hex = \"{}\"\n\
+             layers = \"{}\"\n\
+             power_tier = \"{}\"\n",
             escape_toml_str(&self.server_url),
             escape_toml_str(&self.node_name),
             escape_toml_str(&self.region),
@@ -236,7 +267,9 @@ impl NodeConfig {
             self.max_ram_mb,
             self.max_temp_c,
             self.proposals_per_thread,
-            escape_toml_str(&self.trusted_manifest_pubkey_hex)
+            escape_toml_str(&self.trusted_manifest_pubkey_hex),
+            escape_toml_str(&self.layers),
+            escape_toml_str(&self.power_tier)
         )
     }
 
@@ -275,6 +308,12 @@ impl NodeConfig {
                 }
                 "trusted_manifest_pubkey_hex" => {
                     cfg.trusted_manifest_pubkey_hex = val.to_string();
+                }
+                "layers" if !val.is_empty() => {
+                    cfg.layers = val.to_string();
+                }
+                "power_tier" if !val.is_empty() => {
+                    cfg.power_tier = val.to_string();
                 }
                 _ => {}
             }
@@ -428,6 +467,17 @@ impl RuntimeControlCommand {
         let _ = fs::remove_file(path);
         serde_json::from_str(&txt).ok()
     }
+
+    /// Non-destructively peeks any pending runtime control command (`cocursive pause/resume/stop`)
+    /// so the `< 25 ms` WS inference dispatcher thread reacts immediately even while a Policy VM
+    /// tournament is still executing on the main PoUC loop thread.
+    pub fn peek_if_present(path: &Path) -> Option<Self> {
+        if !path.exists() {
+            return None;
+        }
+        let txt = fs::read_to_string(path).ok()?;
+        serde_json::from_str(&txt).ok()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -474,6 +524,16 @@ pub struct DaemonStatusSnapshot {
     pub last_event: String,
     pub tps_history: Vec<f32>,
     pub evals_sec_history: Vec<f32>,
+    #[serde(default)]
+    pub native_split_infer_ready: bool,
+    #[serde(default)]
+    pub hosted_model: Option<String>,
+    #[serde(default)]
+    pub hosted_layers: Option<String>,
+    #[serde(default)]
+    pub infer_requests_served: u64,
+    #[serde(default)]
+    pub infer_tokens_generated: u64,
 }
 
 impl DaemonStatusSnapshot {
@@ -521,6 +581,11 @@ impl DaemonStatusSnapshot {
             last_event: "Daemon not running".to_string(),
             tps_history: Vec::new(),
             evals_sec_history: Vec::new(),
+            native_split_infer_ready: false,
+            hosted_model: None,
+            hosted_layers: None,
+            infer_requests_served: 0,
+            infer_tokens_generated: 0,
         }
     }
 
