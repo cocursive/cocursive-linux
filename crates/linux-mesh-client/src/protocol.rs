@@ -194,6 +194,8 @@ pub struct ShardEntryWire {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ShardManifestWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
     pub source_gguf: String,
     #[serde(default)]
     pub is_synthetic_fallback: bool,
@@ -202,6 +204,54 @@ pub struct ShardManifestWire {
     pub ed25519_signature: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+pub const ALLOWLISTED_MODEL_IDS: [&str; 3] = [
+    "qwen2.5-coder-0.5b",
+    "qwen2.5-coder-1.5b",
+    "qwen2.5-coder-3b",
+];
+
+/// Validates and normalizes an allowlisted canonical `model_id` (`0.5b` | `1.5b` | `3b`).
+pub fn normalize_allowlisted_model_id(raw: &str) -> Result<&'static str, String> {
+    let low = raw.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "" | "0.5b" | "qwen2.5-coder-0.5b" | "qwen2.5-coder-0.5b-instruct" => {
+            Ok("qwen2.5-coder-0.5b")
+        }
+        "1.5b" | "qwen2.5-coder-1.5b" | "qwen2.5-coder-1.5b-instruct" => {
+            Ok("qwen2.5-coder-1.5b")
+        }
+        "3b" | "qwen2.5-coder-3b" | "qwen2.5-coder-3b-instruct" => Ok("qwen2.5-coder-3b"),
+        other => Err(format!(
+            "unsupported model '{other}' (allowlisted models: qwen2.5-coder-0.5b, qwen2.5-coder-1.5b, qwen2.5-coder-3b)"
+        )),
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelCatalogEntryWire {
+    pub model_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub default_gguf: String,
+    pub num_layers: usize,
+    pub hidden_size: usize,
+    pub base_cost_micro: i64,
+    pub per_token_cost_micro: i64,
+    #[serde(default)]
+    pub provisioned_on_server: bool,
+    #[serde(default)]
+    pub online_workers: usize,
+    #[serde(default)]
+    pub ready_for_inference: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct ModelsCatalogEnvelopeWire {
+    #[serde(default)]
+    models: Vec<ModelCatalogEntryWire>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -796,14 +846,47 @@ impl LinuxMeshClient {
         parse_linux_update_manifest(&text, current_version_code)
     }
 
-    pub fn fetch_and_verify_shard_manifest(&mut self) -> Result<ShardManifestWire, String> {
+    pub fn fetch_models_catalog(&mut self) -> Result<Vec<ModelCatalogEntryWire>, String> {
         let (status, body) =
-            self.json_req("GET", "/api/shards/manifest", false, None, self.timeout_ms)?;
+            self.json_req("GET", "/api/models/catalog", false, None, self.timeout_ms)?;
         if status != 200 {
             return Err(Self::parse_api_error(status, &body));
         }
-        let manifest: ShardManifestWire = serde_json::from_slice(&body)
-            .map_err(|e| format!("failed parsing /api/shards/manifest: {e}"))?;
+        if let Ok(env) = serde_json::from_slice::<ModelsCatalogEnvelopeWire>(&body) {
+            if !env.models.is_empty() {
+                return Ok(env.models);
+            }
+        }
+        serde_json::from_slice::<Vec<ModelCatalogEntryWire>>(&body)
+            .map_err(|e| format!("failed parsing /api/models/catalog: {e}"))
+    }
+
+    pub fn fetch_and_verify_shard_manifest(&mut self) -> Result<ShardManifestWire, String> {
+        self.fetch_and_verify_shard_manifest_for_model("qwen2.5-coder-0.5b")
+    }
+
+    pub fn fetch_and_verify_shard_manifest_for_model(
+        &mut self,
+        model_id: &str,
+    ) -> Result<ShardManifestWire, String> {
+        let canon = normalize_allowlisted_model_id(model_id)?;
+        let path = if canon == "qwen2.5-coder-0.5b" {
+            "/api/shards/manifest".to_string()
+        } else {
+            format!(
+                "/api/shards/manifest?model={}",
+                url_encode_query_component(canon)
+            )
+        };
+        let (status, body) = self.json_req("GET", &path, false, None, self.timeout_ms)?;
+        if status != 200 {
+            return Err(Self::parse_api_error(status, &body));
+        }
+        let mut manifest: ShardManifestWire = serde_json::from_slice(&body)
+            .map_err(|e| format!("failed parsing {path}: {e}"))?;
+        if manifest.model_id.is_none() {
+            manifest.model_id = Some(canon.to_string());
+        }
 
         for s in &manifest.shards {
             if !is_safe_shard_filename(&s.filename) {
@@ -846,6 +929,16 @@ impl LinuxMeshClient {
         entry: &ShardEntryWire,
         shards_dir: &Path,
     ) -> Result<bool, String> {
+        self.download_and_verify_single_shard_for_model("qwen2.5-coder-0.5b", entry, shards_dir)
+    }
+
+    pub fn download_and_verify_single_shard_for_model(
+        &self,
+        model_id: &str,
+        entry: &ShardEntryWire,
+        shards_dir: &Path,
+    ) -> Result<bool, String> {
+        let canon = normalize_allowlisted_model_id(model_id)?;
         if !is_safe_shard_filename(&entry.filename) {
             return Err(format!("refusing invalid shard filename '{}'", entry.filename));
         }
@@ -883,7 +976,14 @@ impl LinuxMeshClient {
             }
 
             let mut target_ep = self.endpoint.clone();
-            let mut target_path = format!("{}/api/shards/{}", self.endpoint.base_path, entry.filename);
+            let mut target_path = if canon == "qwen2.5-coder-0.5b" {
+                format!("{}/api/shards/{}", self.endpoint.base_path, entry.filename)
+            } else {
+                format!(
+                    "{}/api/shards/{canon}/{}",
+                    self.endpoint.base_path, entry.filename
+                )
+            };
 
             // Follow up to 2 domain-allowlisted HTTPS redirects (e.g. Cloudflare R2 / GitHub Releases)
             let mut redirected_head = None;

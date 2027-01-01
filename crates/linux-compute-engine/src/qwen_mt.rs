@@ -1586,12 +1586,20 @@ impl LayerSliceSpec {
 /// Derives the canonical platform-agnostic `model_id` (e.g. `"qwen2.5-coder-0.5b"`) from `manifest.json`.
 pub fn canonical_model_id_from_source(source_gguf: &str) -> String {
     let low = source_gguf.trim().to_ascii_lowercase();
-    if low.contains("qwen2.5-coder-0.5b") || low.is_empty() || low.contains("qwen2.5-coder") {
-        if low.contains("1.5b") {
-            "qwen2.5-coder-1.5b".to_string()
-        } else if low.contains("3b") {
-            "qwen2.5-coder-3b".to_string()
-        } else if low.contains("7b") {
+    if low == "0.5b" || low.contains("qwen2.5-coder-0.5b") {
+        "qwen2.5-coder-0.5b".to_string()
+    } else if low == "1.5b"
+        || low.contains("qwen2.5-coder-1.5b")
+        || (low.contains("qwen2.5-coder") && low.contains("1.5b"))
+    {
+        "qwen2.5-coder-1.5b".to_string()
+    } else if low == "3b"
+        || low.contains("qwen2.5-coder-3b")
+        || (low.contains("qwen2.5-coder") && low.contains("3b"))
+    {
+        "qwen2.5-coder-3b".to_string()
+    } else if low.is_empty() || low.contains("qwen2.5-coder") {
+        if low.contains("7b") {
             "qwen2.5-coder-7b".to_string()
         } else if low.contains("14b") {
             "qwen2.5-coder-14b".to_string()
@@ -1613,6 +1621,8 @@ struct OptionalLocalShardEntry {
 #[derive(Deserialize, Default)]
 struct OptionalLocalManifest {
     #[serde(default)]
+    model_id: Option<String>,
+    #[serde(default)]
     source_gguf: Option<String>,
     #[serde(default)]
     config: Option<OptionalManifestConfig>,
@@ -1624,6 +1634,10 @@ struct OptionalLocalManifest {
 struct OptionalManifestConfig {
     #[serde(default)]
     num_layers: Option<usize>,
+    #[serde(default)]
+    num_key_value_heads: Option<usize>,
+    #[serde(default)]
+    head_dim: Option<usize>,
     #[serde(default)]
     eos_token_id: Option<u32>,
 }
@@ -1783,8 +1797,15 @@ impl MultiThreadQwenEngine {
 
         let model_id = manifest_opt
             .as_ref()
-            .and_then(|m| m.source_gguf.as_deref())
+            .and_then(|m| m.model_id.as_deref())
+            .filter(|s| !s.trim().is_empty())
             .map(canonical_model_id_from_source)
+            .or_else(|| {
+                manifest_opt
+                    .as_ref()
+                    .and_then(|m| m.source_gguf.as_deref())
+                    .map(canonical_model_id_from_source)
+            })
             .unwrap_or_else(|| "qwen2.5-coder-0.5b".to_string());
 
         let manifest_num_layers = manifest_opt
@@ -1913,12 +1934,36 @@ impl MultiThreadQwenEngine {
 
         let cap = ring_cap.max(64);
         let slice_layers_count = hosted_layer_end - hosted_layer_start;
+        // Dynamically inspect `kv_dim = num_kv_heads * head_dim` from the first hosted layer shard header
+        // (or manifest config) so 0.5B (`128`), 1.5B (`256`), and 3B (`256..512`) reserve exact KV bytes.
+        let est_kv_dim = layer_filenames
+            .first()
+            .and_then(|(_, fname)| {
+                use std::io::Read;
+                let mut f = fs::File::open(shards_dir.join(fname)).ok()?;
+                let mut hdr = [0u8; 32];
+                f.read_exact(&mut hdr).ok()?;
+                if &hdr[0..8] != SHARD_LAYER_MAGIC {
+                    return None;
+                }
+                let nkv = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]) as usize;
+                let hd = u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) as usize;
+                let prod = nkv.saturating_mul(hd);
+                (prod > 0 && prod <= 16_384).then_some(prod)
+            })
+            .or_else(|| {
+                let cfg = manifest_opt.as_ref()?.config.as_ref()?;
+                let prod = cfg.num_key_value_heads?.saturating_mul(cfg.head_dim?);
+                (prod > 0 && prod <= 16_384).then_some(prod)
+            })
+            .unwrap_or(256);
+
         // Reserve exact slice shard bytes + bounded 4-session KV-cache pool + scratch buffers
         let kv_pool_est = MAX_CONCURRENT_KV_SESSIONS
             .saturating_mul(slice_layers_count)
             .saturating_mul(2)
             .saturating_mul(cap)
-            .saturating_mul(256)
+            .saturating_mul(est_kv_dim)
             .saturating_mul(2);
         let ram_lease = if let Some(sup) = supervisor {
             let meter = sup.memory_meter();
@@ -2050,6 +2095,10 @@ impl MultiThreadQwenEngine {
 
     pub fn active_session_count(&self) -> usize {
         self.sessions.len()
+    }
+
+    pub fn session_codec_beta(&self, request_id: &str) -> Option<f32> {
+        self.sessions.get(request_id).map(|s| s.out_codec.beta())
     }
 
     pub fn num_layers(&self) -> usize {
@@ -2321,7 +2370,7 @@ impl MultiThreadQwenEngine {
         merged[0].0
     }
 
-    /// Executes a micro-batch of tokens or 4-bit/6-bit FWHT hidden-state packets across
+    /// Executes a micro-batch of tokens or 4/6/8-bit FWHT hidden-state packets across
     /// `layer_start..layer_end` for `request_id` using the session-isolated KV-cache pool
     /// and `PersistentWorkerPool`, skipping `lm_head` on all prefill tokens except the final token.
     #[allow(clippy::too_many_arguments)]
@@ -2333,6 +2382,32 @@ impl MultiThreadQwenEngine {
         start_pos: usize,
         input: StageInputTokensOrHidden<'_>,
         output_action: StageOutputAction,
+        supervisor: Option<&mut LinuxHardwareSupervisor>,
+    ) -> Result<StageBatchExecutionOutput, String> {
+        self.execute_stage_step_batch_with_beta(
+            request_id,
+            layer_start,
+            layer_end,
+            start_pos,
+            input,
+            output_action,
+            None,
+            supervisor,
+        )
+    }
+
+    /// Executes a stage micro-batch while dynamically applying an optional Policy-VM-evolved
+    /// `error_beta` gain (`0.0..=0.98`) to the session's `FwhtErrorFeedbackCodec`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_stage_step_batch_with_beta(
+        &mut self,
+        request_id: &str,
+        layer_start: usize,
+        layer_end: usize,
+        start_pos: usize,
+        input: StageInputTokensOrHidden<'_>,
+        output_action: StageOutputAction,
+        error_beta: Option<f32>,
         mut supervisor: Option<&mut LinuxHardwareSupervisor>,
     ) -> Result<StageBatchExecutionOutput, String> {
         if request_id.trim().is_empty() || request_id.len() > 96 {
@@ -2405,6 +2480,13 @@ impl MultiThreadQwenEngine {
         }
 
         self.ensure_session_slot(request_id, start_pos == 0);
+        if let Some(beta) = error_beta {
+            if beta.is_finite() {
+                if let Some(sess) = self.sessions.get_mut(request_id) {
+                    sess.out_codec.set_beta(beta);
+                }
+            }
+        }
         let local_start = layer_start - self.hosted_layer_start;
         let local_end = layer_end - self.hosted_layer_start;
         let hidden = self.layers[0].hidden_size;

@@ -64,6 +64,8 @@ pub enum WsSignalEnvelope {
         active_threads: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_context_tokens: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        jitter_ms: Option<f32>,
     },
     InferReady {
         peer_id: String,
@@ -100,6 +102,8 @@ pub enum WsSignalEnvelope {
         temperature: f32,
         #[serde(default)]
         sample_seed: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_beta: Option<f32>,
     },
     InferStageResponse {
         stage_req_id: String,
@@ -316,15 +320,20 @@ impl LinuxQuorumWsSession {
     ) -> Result<(), String> {
         let active_native = if compute_active { native_infer } else { None };
         let (proof_hex, _cos) = build_ws_quorum_compute_proof_hex(&self.peer_id);
-        let mut caps = vec!["pouc_forge".to_string(), "linux_native".to_string()];
+        let mut caps = vec![
+            "pouc_forge".to_string(),
+            "linux_native".to_string(),
+            "fwht_adaptive_v1".to_string(),
+        ];
         if active_native.is_some() {
             caps.push("native_split_infer".to_string());
         }
 
+        let clamped_rtt = intra_rtt_ms.clamp(1.0, 2500.0);
         let reg = WsSignalEnvelope::Register {
             peer_id: self.peer_id.clone(),
             region: region.to_string(),
-            intra_rtt_ms: intra_rtt_ms.clamp(1.0, 2500.0),
+            intra_rtt_ms: clamped_rtt,
             safe_worker_ram_mb: safe_worker_ram_mb.clamp(64, 65_535),
             compute_ms_per_layer: compute_ms_per_layer.clamp(0.2, 500.0),
             upload_mbps: upload_mbps.clamp(1.0, 1000.0),
@@ -340,6 +349,7 @@ impl LinuxQuorumWsSession {
             power_tier: active_native.map(|c| c.power_tier.clone()),
             active_threads: active_native.map(|c| c.active_threads),
             max_context_tokens: active_native.map(|c| c.max_context_tokens),
+            jitter_ms: Some((clamped_rtt * 0.16).clamp(0.5, 180.0)),
         };
         let json = serde_json::to_string(&reg)
             .map_err(|e| format!("serialize WS register failed: {e}"))?;

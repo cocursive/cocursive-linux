@@ -255,7 +255,7 @@ pub fn generate_shell_completions(shell: &str) -> Result<String, String> {
     let cmds = "init pair whoami balance unlink start top status tune pause resume stop service models infer infer-local bench doctor update completions man self-test";
     match shell.trim().to_ascii_lowercase().as_str() {
         "bash" => Ok(format!(
-            "_cocursive_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [ $COMP_CWORD -eq 1 ]; then\n    COMPREPLY=( $(compgen -W \"{cmds}\" -- \"$cur\") )\n  else\n    COMPREPLY=( $(compgen -W \"--json --threads --profile --cpu-limit --cpuset --headless --server-url --help\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _cocursive_completions cocursive\n"
+            "_cocursive_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [ $COMP_CWORD -eq 1 ]; then\n    COMPREPLY=( $(compgen -W \"{cmds}\" -- \"$cur\") )\n  else\n    COMPREPLY=( $(compgen -W \"--json --model --layers --threads --profile --cpu-limit --cpuset --headless --enable-inference --server-url --help\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _cocursive_completions cocursive\n"
         )),
         "zsh" => Ok(format!(
             "#compdef cocursive\n_cocursive() {{\n  local -a subcmds\n  subcmds=({cmds})\n  _describe 'command' subcmds\n}}\ncompdef _cocursive cocursive\n"

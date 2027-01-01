@@ -55,10 +55,10 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-cocursive-linux-v060-zig-${{ hashFiles('**/Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          key: ${{ runner.os }}-cocursive-linux-v061-zig-${{ hashFiles('**/Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
           restore-keys: |
+            ${{ runner.os }}-cocursive-linux-v061-zig-
             ${{ runner.os }}-cocursive-linux-v060-zig-
-            ${{ runner.os }}-cocursive-linux-v050-zig-
 
       - name: Run locked workspace unit tests, Clippy & Zero-Trust end-to-end self-test
         run: |
@@ -117,13 +117,13 @@ jobs:
 
           SHA_X64="$(awk '{print $1}' cocursive-linux-x86_64.sha256)"
           SHA_ARM="$(awk '{print $1}' cocursive-linux-aarch64.sha256)"
-          printf '%s\n' "{\"version_code\":12,\"version_name\":\"0.6.0\",\"release_published\":true,\"download_url_x86_64\":\"https://github.com/cocursive/cocursive-linux/releases/download/v0.6.0/cocursive-linux-x86_64.tar.gz\",\"sha256_x86_64\":\"${SHA_X64}\",\"download_url_aarch64\":\"https://github.com/cocursive/cocursive-linux/releases/download/v0.6.0/cocursive-linux-aarch64.tar.gz\",\"sha256_aarch64\":\"${SHA_ARM}\",\"github_release_url\":\"https://github.com/cocursive/cocursive-linux/releases/tag/v0.6.0\",\"notes\":\"v0.6.0: Multi-node native_split_infer backbone engine (--layers sliced RAM loading, 4-session KV pool, <30ms WS stage dispatcher, Ed25519 SignedHopCommitment + BLAKE3 hop chaining, hardware supervisor pin/nice preservation, and infer-local CLI).\"}" > linux-version.json
+          printf '%s\n' "{\"version_code\":13,\"version_name\":\"0.6.1\",\"release_published\":true,\"download_url_x86_64\":\"https://github.com/cocursive/cocursive-linux/releases/download/v0.6.1/cocursive-linux-x86_64.tar.gz\",\"sha256_x86_64\":\"${SHA_X64}\",\"download_url_aarch64\":\"https://github.com/cocursive/cocursive-linux/releases/download/v0.6.1/cocursive-linux-aarch64.tar.gz\",\"sha256_aarch64\":\"${SHA_ARM}\",\"github_release_url\":\"https://github.com/cocursive/cocursive-linux/releases/tag/v0.6.1\",\"notes\":\"v0.6.1 (Milestone M3): Adaptive 4/6/8-bit Policy-VM-driven FWHT split inference (fwht_adaptive_v1 + dynamic error_beta), multi-model 0.5B/1.5B/3B shard catalog (--model), and dynamic KV memory sizing.\"}" > linux-version.json
           cat linux-version.json
 
       - name: Upload static Linux binaries, SHA256SUMS & ready-to-deploy linux-version.json
         uses: actions/upload-artifact@v4
         with:
-          name: cocursive-linux-v0.6.0-static-musl
+          name: cocursive-linux-v0.6.1-static-musl
           path: |
             dist/cocursive-linux-x86_64
             dist/cocursive-linux-aarch64

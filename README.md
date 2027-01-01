@@ -1,4 +1,4 @@
-# CoCursive / AetherMesh Linux Node (`v0.6.0`)
+# CoCursive / AetherMesh Linux Node (`v0.6.1`)
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
 [![Targets](https://img.shields.io/badge/Linux-x86__64%20%7C%20aarch64%20(static%20musl)-FCC624.svg)](.github/workflows/build-and-verify.yml)
@@ -20,9 +20,9 @@ When you start `cocursive start` (interactively or under rootless `systemd --use
    - Submits **only the single best tournament winner** per 5.4-second window — zero HTTP spam on the coordinator, while scaling your probability of winning **`+0.250000 Ŧ` Discovery Bonuses** proportionally with your CPU core count!
 2. **Cryptographic FWHT Split-Layer Verification (`/api/miner/split-*` & `/ws/signal`)**:
    - Executes real layer residual activation steps + Radix-4 dyadic 4/6/8-bit FWHT compression (`3,584 B -> 568 B`, `6.31x` bandwidth reduction) and registers on `/ws/signal` as an active verified Linux quorum anchor.
-3. **Resumable BLAKE3-Verified GGUF Shard Sync & Local Multi-Thread Inference (`cocursive models` / `infer`)**:
-   - Downloads `Qwen2.5-Coder` shards via resumable HTTP `206 Range` streams (`64 KiB` RAM chunks) and verifies every single shard's **256-bit BLAKE3 digest** (plus optional offline `Ed25519` manifest signature) *before* committing `.part` files to disk.
-   - Executes multi-threaded quantized `Q4_K`/`Q6_K`/`Q8_0` matrix-vector projections across your configured CPU threads, protected by a local **Client-Side Secret Scrubber**.
+3. **Resumable BLAKE3-Verified Multi-Model GGUF Shard Sync & Adaptive 4/6/8-Bit Split Inference (`cocursive models` / `infer-local`)**:
+   - Downloads allowlisted `Qwen2.5-Coder` (`0.5B` / `1.5B` / `3B`) shards via resumable HTTP `206 Range` streams (`64 KiB` RAM chunks) and verifies every single shard's **256-bit BLAKE3 digest** (plus optional offline `Ed25519` manifest signature) *before* committing `.part` files to disk.
+   - Executes multi-threaded quantized `Q4_K`/`Q6_K`/`Q8_0` matrix-vector projections across your configured CPU threads with live Policy-VM-governed `4/6/8`-bit FWHT stage compression and dynamic error-feedback `beta`, protected by a local **Client-Side Secret Scrubber**.
 4. **Hardware, Cgroups v2 & Thermal Supervision (`crates/linux-hardware-guard`)**:
    - Automatically detects physical P-cores vs E-cores, avoids unnecessary SMT/HyperThreading contention in `balanced`/`performance` profiles, honors Docker/LXC **cgroup v2** (`cpu.max` & `memory.max`) quotas, enforces `--cpu-limit <10..100>%` duty-cycle caps, and pauses automatically if CPU package temperature reaches `--max-temp-c`.
 
@@ -51,7 +51,8 @@ When you start `cocursive start` (interactively or under rootless `systemd --use
 # 3. Link to your cocursive.com account (generate 6-char code under "+ Add Linux Server / PC")
 ./cocursive pair K9P-4X2 --name "homelab-ryzen"
 
-# 4. Sync BLAKE3-verified Qwen2.5 shards (or slice `--layers 0..12`) for native_split_infer
+# 4. Sync BLAKE3-verified Qwen2.5 shards (supports 0.5b default, `--model qwen2.5-coder-1.5b`, `--model qwen2.5-coder-3b`, and `--layers 0..12`)
+./cocursive models list
 ./cocursive models sync
 
 # 5. Run with live Task-Manager terminal TUI (or install as 24/7 rootless systemd service)

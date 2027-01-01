@@ -28,7 +28,8 @@ use linux_hardware_guard::topology::{compute_duty_cycle_sleep_ms, ComputeProfile
 use linux_hardware_guard::LinuxHardwareSupervisor;
 use linux_mesh_client::http_tls::ParsedEndpoint;
 use linux_mesh_client::protocol::{
-    format_micro_tokens, is_shard_required_for_slice, LinuxMeshClient, RgoTelemetryPostWire,
+    format_micro_tokens, is_shard_required_for_slice, normalize_allowlisted_model_id,
+    LinuxMeshClient, RgoTelemetryPostWire,
 };
 use linux_mesh_client::ws_quorum::{
     LinuxQuorumWsSession, NativeSplitCapabilityConfig, WsSignalEnvelope,
@@ -159,6 +160,7 @@ pub(crate) fn handle_inbound_stage_request(
             output_mode,
             temperature,
             sample_seed,
+            error_beta,
             ..
         } => {
             let t0 = Instant::now();
@@ -199,6 +201,9 @@ pub(crate) fn handle_inbound_stage_request(
                 },
                 "fwht_6bit" => StageOutputAction::EmitFwhtPackets {
                     quant_bits: QuantBits::Bits6,
+                },
+                "fwht_8bit" => StageOutputAction::EmitFwhtPackets {
+                    quant_bits: QuantBits::Bits8,
                 },
                 "prefill_kv_only" => StageOutputAction::PrefillKvOnly,
                 "sample_token" => StageOutputAction::SampleNextToken {
@@ -262,13 +267,14 @@ pub(crate) fn handle_inbound_stage_request(
                         batch_len,
                     }
                 };
-                eng.execute_stage_step_batch(
+                eng.execute_stage_step_batch_with_beta(
                     &request_id,
                     layer_start,
                     layer_end,
                     start_pos,
                     stage_inp,
                     out_action,
+                    error_beta,
                     None,
                 )
             };
@@ -532,10 +538,14 @@ pub fn run_node_daemon(
     }
 
     let slice_spec = LayerSliceSpec::parse(&cfg.layers)?;
-    let active_shards_dir = paths.effective_shards_dir();
+    let canon_model = normalize_allowlisted_model_id(&cfg.model_id)?;
+    let target_shards_dir = paths.shards_dir_for_model(canon_model);
+    let active_shards_dir = paths.effective_shards_dir_for_model(canon_model);
 
     if opts.auto_sync_shards && !active_shards_dir.join("manifest.json").exists() {
-        if let Ok(manifest) = client.fetch_and_verify_shard_manifest() {
+        let _ = std::fs::create_dir_all(&target_shards_dir);
+        if let Ok(mut manifest) = client.fetch_and_verify_shard_manifest_for_model(canon_model) {
+            manifest.model_id = Some(canon_model.to_string());
             let total_layers = manifest
                 .extra
                 .get("config")
@@ -554,7 +564,11 @@ pub fn run_node_daemon(
             for entry in &manifest.shards {
                 if is_shard_required_for_slice(entry, slice_spec, total_layers)
                     && client
-                        .download_and_verify_single_shard(entry, &paths.shards_dir)
+                        .download_and_verify_single_shard_for_model(
+                            canon_model,
+                            entry,
+                            &target_shards_dir,
+                        )
                         .is_err()
                 {
                     all_ok = false;
@@ -563,13 +577,13 @@ pub fn run_node_daemon(
             }
             if all_ok {
                 if let Ok(m_json) = serde_json::to_string_pretty(&manifest) {
-                    let _ = std::fs::write(paths.shards_dir.join("manifest.json"), m_json);
+                    let _ = std::fs::write(target_shards_dir.join("manifest.json"), m_json);
                 }
             }
         }
     }
 
-    let resolved_shards_dir = paths.effective_shards_dir();
+    let resolved_shards_dir = paths.effective_shards_dir_for_model(canon_model);
     let (engine_opt, native_cap_opt, infer_load_note) =
         if resolved_shards_dir.join("manifest.json").exists() {
             match MultiThreadQwenEngine::load_slice_from_shards_dir_supervised(

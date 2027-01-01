@@ -27,7 +27,8 @@ use linux_hardware_guard::simd_kernels::active_simd_backend_name;
 use linux_hardware_guard::topology::ComputeProfile;
 use linux_hardware_guard::LinuxHardwareSupervisor;
 use linux_mesh_client::protocol::{
-    format_micro_tokens, is_shard_required_for_slice, LinuxMeshClient,
+    format_micro_tokens, is_shard_required_for_slice, normalize_allowlisted_model_id,
+    LinuxMeshClient, ALLOWLISTED_MODEL_IDS,
 };
 use self_test::run_full_zero_trust_self_test;
 use serde::Serialize;
@@ -110,6 +111,7 @@ pub fn print_global_help() {
          MULTI-THREAD & HARDWARE FLAGS (for `init`, `start`, `tune`, `bench`, `service install`):\n\
            --threads <N|auto>         Explicit worker thread count (1..256 or auto)\n\
            --profile <NAME>           eco | balanced (default) | performance | max\n\
+           --model <MODEL_ID>         qwen2.5-coder-0.5b (default) | qwen2.5-coder-1.5b | qwen2.5-coder-3b\n\
            --layers <auto|START..END> Bounded layer slice to host in RAM (e.g. auto, 0..24, 0..12)\n\
            --enable-inference         Auto-sync & host split-inference shards on `cocursive start`\n\
            --cpu-limit <10..100>      Average CPU duty-cycle cap percentage\n\
@@ -164,6 +166,7 @@ fn extract_infer_prompt(sub_args: &[String]) -> Option<&str> {
         "--region",
         "--mode",
         "--proposals-per-thread",
+        "--model",
         "--layers",
         "--power-tier",
     ];
@@ -256,6 +259,10 @@ fn apply_cli_overrides_to_config(cfg: &mut NodeConfig, args: &[String]) -> Resul
             .map_err(|_| format!("invalid --proposals-per-thread '{ppt}'"))?
             .clamp(4, 256);
     }
+    if let Some(mdl) = flag_val(args, "--model") {
+        let canon = normalize_allowlisted_model_id(mdl)?;
+        cfg.model_id = canon.to_string();
+    }
     if let Some(ly) = flag_val(args, "--layers") {
         let _ = LayerSliceSpec::parse(ly)?;
         cfg.layers = ly.trim().to_string();
@@ -334,6 +341,7 @@ pub fn run_cli_from_args(args: &[String], custom_home: Option<&Path>) -> i32 {
             let resp = serde_json::json!({
                 "ok": true,
                 "config_file": paths.config_file,
+                "model_id": cfg.model_id,
                 "identity_fingerprint": ident.fingerprint,
                 "public_key_hex": ident.public_key_hex,
                 "profile": sup.thread_plan.profile.as_str(),
@@ -768,18 +776,34 @@ pub fn run_cli_from_args(args: &[String], custom_home: Option<&Path>) -> i32 {
                 .map(String::as_str)
                 .unwrap_or("list");
             let mut cfg = NodeConfig::load_or_default(&paths.config_file);
-            let _ = apply_cli_overrides_to_config(&mut cfg, sub_args);
+            if let Err(e) = apply_cli_overrides_to_config(&mut cfg, sub_args) {
+                return emit_cli_error(json_mode, EXIT_USAGE, &e);
+            }
+            let canon_model = match normalize_allowlisted_model_id(&cfg.model_id) {
+                Ok(m) => m,
+                Err(e) => return emit_cli_error(json_mode, EXIT_USAGE, &e),
+            };
             let _ = paths.ensure_dirs();
+            let model_shards_dir = paths.shards_dir_for_model(canon_model);
 
             match action {
                 "clean" => {
-                    let _ = std::fs::remove_dir_all(&paths.shards_dir);
-                    let _ = std::fs::create_dir_all(&paths.shards_dir);
-                    let out = serde_json::json!({ "ok": true, "cleaned_dir": paths.shards_dir });
-                    print_out(json_mode, &out, "Cleaned local GGUF shards cache.");
+                    let _ = std::fs::remove_dir_all(&model_shards_dir);
+                    let _ = std::fs::create_dir_all(&model_shards_dir);
+                    let out = serde_json::json!({
+                        "ok": true,
+                        "model_id": canon_model,
+                        "cleaned_dir": model_shards_dir,
+                    });
+                    print_out(
+                        json_mode,
+                        &out,
+                        &format!("Cleaned local GGUF shards cache for {canon_model}."),
+                    );
                     EXIT_OK
                 }
                 "sync" => {
+                    let _ = std::fs::create_dir_all(&model_shards_dir);
                     let mut client = match LinuxMeshClient::new(&cfg.server_url, None) {
                         Ok(c) => c,
                         Err(e) => return emit_cli_error(json_mode, EXIT_SECURITY, &e),
@@ -787,10 +811,11 @@ pub fn run_cli_from_args(args: &[String], custom_home: Option<&Path>) -> i32 {
                     if !cfg.trusted_manifest_pubkey_hex.is_empty() {
                         client.set_trusted_manifest_pubkey(Some(cfg.trusted_manifest_pubkey_hex.clone()));
                     }
-                    let manifest = match client.fetch_and_verify_shard_manifest() {
+                    let mut manifest = match client.fetch_and_verify_shard_manifest_for_model(canon_model) {
                         Ok(m) => m,
                         Err(e) => return emit_cli_error(json_mode, EXIT_NETWORK, &e),
                     };
+                    manifest.model_id = Some(canon_model.to_string());
                     let slice_spec = match LayerSliceSpec::parse(&cfg.layers) {
                         Ok(s) => s,
                         Err(e) => return emit_cli_error(json_mode, EXIT_USAGE, &e),
@@ -820,15 +845,20 @@ pub fn run_cli_from_args(args: &[String], custom_home: Option<&Path>) -> i32 {
                     for (idx, entry) in target_shards.iter().enumerate() {
                         if !json_mode {
                             println!(
-                                "[{}/{}] Verifying / syncing {} ({:.2} MB, BLAKE3 {}...)",
+                                "[{}/{}] Verifying / syncing {} for {} ({:.2} MB, BLAKE3 {}...)",
                                 idx + 1,
                                 total,
                                 entry.filename,
+                                canon_model,
                                 (entry.byte_size as f64) / (1024.0 * 1024.0),
                                 &entry.blake3[..12]
                             );
                         }
-                        match client.download_and_verify_single_shard(entry, &paths.shards_dir) {
+                        match client.download_and_verify_single_shard_for_model(
+                            canon_model,
+                            entry,
+                            &model_shards_dir,
+                        ) {
                             Ok(true) => downloaded += 1,
                             Ok(false) => cached += 1,
                             Err(e) => return emit_cli_error(json_mode, EXIT_SECURITY, &e),
@@ -836,29 +866,30 @@ pub fn run_cli_from_args(args: &[String], custom_home: Option<&Path>) -> i32 {
                     }
                     // Save verified manifest copy locally
                     if let Ok(m_json) = serde_json::to_string_pretty(&manifest) {
-                        let _ = std::fs::write(paths.shards_dir.join("manifest.json"), m_json);
+                        let _ = std::fs::write(model_shards_dir.join("manifest.json"), m_json);
                     }
                     let out = serde_json::json!({
                         "ok": true,
+                        "model_id": canon_model,
                         "source_gguf": manifest.source_gguf,
                         "total_shards": total,
                         "downloaded": downloaded,
                         "already_verified_cached": cached,
-                        "shards_dir": paths.shards_dir,
+                        "shards_dir": model_shards_dir,
                     });
                     print_out(
                         json_mode,
                         &out,
                         &format!(
-                            "All {total} shards for {} verified via BLAKE3 ({downloaded} downloaded, {cached} cached).",
+                            "All {total} shards for {canon_model} ({}) verified via BLAKE3 ({downloaded} downloaded, {cached} cached).",
                             manifest.source_gguf
                         ),
                     );
                     EXIT_OK
                 }
-                "verify" | "list" => {
+                "verify" => {
                     let mut rows = Vec::new();
-                    if let Ok(rd) = std::fs::read_dir(&paths.shards_dir) {
+                    if let Ok(rd) = std::fs::read_dir(&model_shards_dir) {
                         for e in rd.flatten() {
                             let p = e.path();
                             if p.is_file() {
@@ -876,7 +907,8 @@ pub fn run_cli_from_args(args: &[String], custom_home: Option<&Path>) -> i32 {
                     }
                     let out = serde_json::json!({
                         "ok": true,
-                        "shards_dir": paths.shards_dir,
+                        "model_id": canon_model,
+                        "shards_dir": model_shards_dir,
                         "local_verified_files": rows.len(),
                         "files": rows,
                     });
@@ -884,9 +916,93 @@ pub fn run_cli_from_args(args: &[String], custom_home: Option<&Path>) -> i32 {
                         json_mode,
                         &out,
                         &format!(
-                            "Local shards directory: {} ({} BLAKE3-hashed files cached)",
-                            paths.shards_dir.display(),
+                            "Local shards directory for {canon_model}: {} ({} BLAKE3-hashed files cached)",
+                            model_shards_dir.display(),
                             out["local_verified_files"]
+                        ),
+                    );
+                    EXIT_OK
+                }
+                "list" => {
+                    let remote_catalog = if !has_flag(sub_args, "--offline")
+                        && (has_flag(sub_args, "--remote") || flag_val(sub_args, "--server-url").is_some())
+                    {
+                        LinuxMeshClient::new(&cfg.server_url, None)
+                            .ok()
+                            .and_then(|mut c| c.fetch_models_catalog().ok())
+                    } else {
+                        None
+                    };
+
+                    let mut active_files = Vec::new();
+                    if let Ok(rd) = std::fs::read_dir(&model_shards_dir) {
+                        for e in rd.flatten() {
+                            let p = e.path();
+                            if p.is_file() {
+                                if let Ok(f) = File::open(&p) {
+                                    if let Ok((len, b3)) = blake3_hash_reader(f) {
+                                        active_files.push(serde_json::json!({
+                                            "filename": p.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+                                            "byte_size": len,
+                                            "blake3": b3,
+                                        }));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let mut catalog_rows = Vec::with_capacity(ALLOWLISTED_MODEL_IDS.len());
+                    let mut human_lines = Vec::new();
+                    for &mid in &ALLOWLISTED_MODEL_IDS {
+                        let mdir = paths.effective_shards_dir_for_model(mid);
+                        let manifest_present = mdir.join("manifest.json").exists();
+                        let local_count = std::fs::read_dir(&mdir)
+                            .map(|rd| rd.flatten().filter(|e| e.path().is_file()).count())
+                            .unwrap_or(0);
+                        let (layers, hidden, base_micro, tok_micro) = match mid {
+                            "qwen2.5-coder-1.5b" => (28usize, 1536usize, 100_000i64, 4_000i64),
+                            "qwen2.5-coder-3b" => (36usize, 2048usize, 175_000i64, 7_000i64),
+                            _ => (24usize, 896usize, 50_000i64, 2_000i64),
+                        };
+                        let rem = remote_catalog
+                            .as_ref()
+                            .and_then(|v| v.iter().find(|r| r.model_id == mid));
+                        human_lines.push(format!(
+                            "  - {mid:<20} ({layers}L / {hidden}d | {} + {}/tok) -> local: {} files{}",
+                            format_micro_tokens(base_micro),
+                            format_micro_tokens(tok_micro),
+                            local_count,
+                            if manifest_present { " [READY]" } else { "" }
+                        ));
+                        catalog_rows.push(serde_json::json!({
+                            "model_id": mid,
+                            "num_layers": layers,
+                            "hidden_size": hidden,
+                            "base_cost_micro": base_micro,
+                            "per_token_cost_micro": tok_micro,
+                            "shards_dir": mdir,
+                            "local_manifest_present": manifest_present,
+                            "local_files_cached": local_count,
+                            "server_provisioned": rem.map(|r| r.provisioned_on_server),
+                            "server_online_workers": rem.map(|r| r.online_workers),
+                        }));
+                    }
+
+                    let out = serde_json::json!({
+                        "ok": true,
+                        "active_model_id": canon_model,
+                        "shards_dir": model_shards_dir,
+                        "local_verified_files": active_files.len(),
+                        "files": active_files,
+                        "models": catalog_rows,
+                    });
+                    print_out(
+                        json_mode,
+                        &out,
+                        &format!(
+                            "Allowlisted Qwen2.5-Coder Models (active: {canon_model}):\n{}",
+                            human_lines.join("\n")
                         ),
                     );
                     EXIT_OK
@@ -940,7 +1056,7 @@ pub fn run_cli_from_args(args: &[String], custom_home: Option<&Path>) -> i32 {
                 .unwrap_or(32)
                 .clamp(1, 512);
 
-            let active_shards_dir = paths.effective_shards_dir();
+            let active_shards_dir = paths.effective_shards_dir_for_model(&cfg.model_id);
             let mut engine = match MultiThreadQwenEngine::load_from_shards_dir_supervised(
                 &active_shards_dir,
                 DEFAULT_SESSION_RING_CAP.max(512),
@@ -951,7 +1067,10 @@ pub fn run_cli_from_args(args: &[String], custom_home: Option<&Path>) -> i32 {
                     return emit_cli_error(
                         json_mode,
                         EXIT_USAGE,
-                        &format!("{e} — run `cocursive models sync` first to cache BLAKE3-verified Qwen2.5 shards"),
+                        &format!(
+                            "{e} — run `cocursive models sync --model {}` first to cache BLAKE3-verified Qwen2.5 shards",
+                            cfg.model_id
+                        ),
                     )
                 }
             };
@@ -1637,6 +1756,7 @@ mod tests {
                     };
                     let reg_json = String::from_utf8_lossy(&decode_masked(&rbuf[..rn])).into_owned();
                     assert!(reg_json.contains("native_split_infer"), "reg_json: {reg_json}");
+                    assert!(reg_json.contains("fwht_adaptive_v1"), "reg_json: {reg_json}");
                     assert!(!reg_json.contains("webrtc_split"), "reg_json: {reg_json}");
                     assert!(!reg_json.contains("ccw_"), "WS JSON must never leak raw ccw_ token");
 
@@ -1659,6 +1779,7 @@ mod tests {
                         output_mode: "sample_token".into(),
                         temperature: 0.0,
                         sample_seed: 0,
+                        error_beta: None,
                     };
                     let payload = serde_json::to_vec(&stage_req).unwrap();
                     let mut frame = vec![0x81];
@@ -1843,6 +1964,7 @@ mod tests {
                 output_mode: "sample_token".into(),
                 temperature: 0.0,
                 sample_seed: 42,
+                error_beta: None,
             };
 
             let resp_ok = handle_inbound_stage_request(
@@ -1887,6 +2009,396 @@ mod tests {
                 other => panic!("expected paused InferStageResponse, got {other:?}"),
             }
         }
+
+        let _ = std::fs::remove_dir_all(&tmp_home);
+    }
+
+    #[test]
+    fn v061_fwht_8bit_dynamic_error_beta_and_15b_namespaced_model_sync_and_load() {
+        use crate::daemon_loop::{
+            handle_inbound_stage_request, WorkerPoolScheduleConfig, WsDispatcherShared,
+        };
+        use linux_compute_engine::fwht_split::{
+            estimate_packet_wire_bytes, f32_to_f16_bits, CompressedResidualPacket,
+            DeterministicRng, QuantBits,
+        };
+        use linux_crypto_trust::blake3_pure::{blake3_hash_hex, hex_to_bytes};
+        use linux_hardware_guard::thermal::LinuxThermalController;
+        use linux_mesh_client::ws_quorum::WsSignalEnvelope;
+        use std::collections::HashMap;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicBool, AtomicU64, Ordering},
+            Arc, Mutex,
+        };
+
+        let tmp_home = std::env::temp_dir().join(format!(
+            "cocursive_v061_15b_and_8bit_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_home);
+        let paths = NodePaths::resolve(Some(&tmp_home));
+        paths.ensure_dirs().unwrap();
+
+        // Build a synthetic 2-layer `qwen2.5-coder-1.5b` (`hidden = 1536`, `kv_dim = 256`) model on a mock HTTP server
+        let hidden = 1536usize;
+        let inter = 256usize;
+        let num_q_heads = 12usize;
+        let num_kv_heads = 2usize;
+        let head_dim = 128usize;
+        let kv_dim = num_kv_heads * head_dim;
+        let vocab_size = 320usize;
+        let eps = 1e-6f32;
+        let theta = 1_000_000.0f32;
+        let mut rng = DeterministicRng::new(0xAE74_0610);
+
+        let pack_f32 = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let pack_q8 = |in_d: usize, out_d: usize, sc: f32, r: &mut DeterministicRng| -> Vec<u8> {
+            let d_f16 = f32_to_f16_bits(sc / 127.0);
+            let mut out = Vec::with_capacity(out_d * (in_d / 32) * 34);
+            for _ in 0..(out_d * (in_d / 32)) {
+                out.extend_from_slice(&d_f16.to_le_bytes());
+                for _ in 0..32 {
+                    out.push((((r.next_u32() % 101) as i32 - 50) as i8) as u8);
+                }
+            }
+            out
+        };
+
+        let mut served_files: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut m_shards = Vec::new();
+        {
+            let mut register = |name: &str, kind: &str, l: Option<usize>, p: Option<usize>, b: Vec<u8>| {
+                m_shards.push(serde_json::json!({
+                    "filename": name,
+                    "kind": kind,
+                    "layer_index": l,
+                    "part_index": p,
+                    "byte_size": b.len() as u64,
+                    "blake3": blake3_hash_hex(&b),
+                }));
+                served_files.insert(name.to_string(), b);
+            };
+
+            let emb_w = pack_q8(hidden, vocab_size, 0.2, &mut rng);
+            let mut emb = Vec::from(&b"AMESHEMB"[..]);
+            emb.extend_from_slice(&(vocab_size as u32).to_le_bytes());
+            emb.extend_from_slice(&(hidden as u32).to_le_bytes());
+            emb.extend_from_slice(&8u32.to_le_bytes());
+            emb.extend_from_slice(&(emb_w.len() as u32).to_le_bytes());
+            emb.extend_from_slice(&emb_w);
+            register("embed_tokens.bin", "embed_tokens", None, None, emb);
+
+            let ones_h = vec![1.0f32; hidden];
+            let zero_h = vec![0.0f32; hidden];
+            let zero_kv = vec![0.0f32; kv_dim];
+            for l in 0..2usize {
+                let tensors: [(u32, usize, usize, Vec<u8>); 12] = [
+                    (0, hidden, 1, pack_f32(&ones_h)),
+                    (8, hidden, hidden, pack_q8(hidden, hidden, 0.08, &mut rng)),
+                    (0, hidden, 1, pack_f32(&zero_h)),
+                    (8, hidden, kv_dim, pack_q8(hidden, kv_dim, 0.08, &mut rng)),
+                    (0, kv_dim, 1, pack_f32(&zero_kv)),
+                    (8, hidden, kv_dim, pack_q8(hidden, kv_dim, 0.08, &mut rng)),
+                    (0, kv_dim, 1, pack_f32(&zero_kv)),
+                    (8, hidden, hidden, pack_q8(hidden, hidden, 0.06, &mut rng)),
+                    (0, hidden, 1, pack_f32(&ones_h)),
+                    (8, hidden, inter, pack_q8(hidden, inter, 0.08, &mut rng)),
+                    (8, hidden, inter, pack_q8(hidden, inter, 0.08, &mut rng)),
+                    (8, inter, hidden, pack_q8(inter, hidden, 0.06, &mut rng)),
+                ];
+                let mut lb = Vec::from(&b"AMESHLYR"[..]);
+                for v in [l, hidden, inter, num_q_heads, num_kv_heads, head_dim] {
+                    lb.extend_from_slice(&(v as u32).to_le_bytes());
+                }
+                lb.extend_from_slice(&eps.to_le_bytes());
+                lb.extend_from_slice(&theta.to_le_bytes());
+                lb.extend_from_slice(&12u32.to_le_bytes());
+                let mut off = 44 + 12 * 20;
+                for (gt, id, od, d) in &tensors {
+                    lb.extend_from_slice(&gt.to_le_bytes());
+                    lb.extend_from_slice(&(*id as u32).to_le_bytes());
+                    lb.extend_from_slice(&(*od as u32).to_le_bytes());
+                    lb.extend_from_slice(&(off as u32).to_le_bytes());
+                    lb.extend_from_slice(&(d.len() as u32).to_le_bytes());
+                    off += d.len();
+                }
+                for (_, _, _, d) in &tensors {
+                    lb.extend_from_slice(d);
+                }
+                register(
+                    &format!("layer_{l:02}.bin"),
+                    "transformer_layer",
+                    Some(l),
+                    None,
+                    lb,
+                );
+            }
+
+            let norm_b = pack_f32(&ones_h);
+            let lmw = pack_q8(hidden, vocab_size, 0.2, &mut rng);
+            let mut lmb = Vec::from(&b"AMESHLMH"[..]);
+            for v in [0u32, 1, 0, vocab_size as u32, hidden as u32] {
+                lmb.extend_from_slice(&v.to_le_bytes());
+            }
+            lmb.extend_from_slice(&eps.to_le_bytes());
+            lmb.extend_from_slice(&8u32.to_le_bytes());
+            lmb.extend_from_slice(&(lmw.len() as u32).to_le_bytes());
+            lmb.extend_from_slice(&norm_b);
+            lmb.extend_from_slice(&lmw);
+            register("norm_lm_head_part0.bin", "partitioned_lm_head", None, Some(0), lmb);
+
+            let mut byte_to_char = ['\0'; 256];
+            let mut extra = 0u32;
+            for b in 0u16..256 {
+                let direct =
+                    (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b);
+                let cp = if direct { b as u32 } else { 256 + extra };
+                if !direct {
+                    extra += 1;
+                }
+                byte_to_char[b as usize] = char::from_u32(cp).unwrap_or('?');
+            }
+            let mut tokens: Vec<String> = (0..256).map(|b| byte_to_char[b].to_string()).collect();
+            while tokens.len() < vocab_size - 2 {
+                tokens.push(format!("tok_{}", tokens.len()));
+            }
+            tokens.push("<|endoftext|>".into());
+            tokens.push("<|im_end|>".into());
+            let tj = serde_json::to_vec(&serde_json::json!({
+                "eos_token_id": (vocab_size - 1) as u32,
+                "tokens": tokens,
+                "merges": [],
+            }))
+            .unwrap();
+            register("tokenizer.json", "bpe_tokenizer", None, None, tj);
+        }
+
+        let manifest_json = serde_json::to_vec(&serde_json::json!({
+            "model_id": "qwen2.5-coder-1.5b",
+            "source_gguf": "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf",
+            "config": {
+                "num_layers": 2,
+                "hidden_size": hidden,
+                "num_key_value_heads": num_kv_heads,
+                "head_dim": head_dim,
+                "eos_token_id": (vocab_size - 1) as u32,
+            },
+            "shards": m_shards,
+        }))
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _ = listener.set_nonblocking(true);
+        let addr = listener.local_addr().unwrap();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_c = Arc::clone(&stop_srv);
+        let saw_15b_manifest_query = Arc::new(AtomicBool::new(false));
+        let saw_15b_manifest_c = Arc::clone(&saw_15b_manifest_query);
+        let saw_15b_shard_route = Arc::new(AtomicBool::new(false));
+        let saw_15b_shard_c = Arc::clone(&saw_15b_shard_route);
+
+        let srv_handle = std::thread::spawn(move || {
+            while !stop_srv_c.load(Ordering::Relaxed) {
+                let mut stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(2_000)));
+                let mut buf = [0u8; 8192];
+                let Ok(n) = stream.read(&mut buf) else { continue };
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                if first.starts_with("GET /api/shards/manifest?model=qwen2.5-coder-1.5b ") {
+                    saw_15b_manifest_c.store(true, Ordering::SeqCst);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        manifest_json.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&manifest_json);
+                } else if let Some(rest) =
+                    first.strip_prefix("GET /api/shards/qwen2.5-coder-1.5b/")
+                {
+                    let fname = rest.split_whitespace().next().unwrap_or("");
+                    if let Some(bytes) = served_files.get(fname) {
+                        saw_15b_shard_c.store(true, Ordering::SeqCst);
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(bytes);
+                    }
+                } else {
+                    let body = b"{\"error\":\"not_found\"}";
+                    let hdr = format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+            }
+        });
+
+        // 1. Sync namespaced 1.5B shards via `--model qwen2.5-coder-1.5b`
+        let rc_sync = run_cli_from_args(
+            &[
+                "cocursive".into(),
+                "models".into(),
+                "sync".into(),
+                "--model".into(),
+                "qwen2.5-coder-1.5b".into(),
+                "--server-url".into(),
+                format!("http://{addr}"),
+                "--json".into(),
+            ],
+            Some(&tmp_home),
+        );
+        stop_srv.store(true, Ordering::SeqCst);
+        let _ = srv_handle.join();
+        assert_eq!(rc_sync, EXIT_OK);
+        assert!(saw_15b_manifest_query.load(Ordering::SeqCst));
+        assert!(saw_15b_shard_route.load(Ordering::SeqCst));
+
+        // Verify namespaced path `<data_dir>/models/shards/qwen2.5-coder-1.5b` is populated while legacy `0.5b` root has no manifest
+        let dir_15b = paths.shards_dir_for_model("qwen2.5-coder-1.5b");
+        assert!(dir_15b.join("manifest.json").exists());
+        assert!(dir_15b.join("layer_00.bin").exists());
+        assert!(!paths.shards_dir.join("manifest.json").exists());
+
+        // 2. Verify `cocursive models list --offline --json` & `cocursive infer-local --model qwen2.5-coder-1.5b`
+        let rc_list = run_cli_from_args(
+            &[
+                "cocursive".into(),
+                "models".into(),
+                "list".into(),
+                "--model".into(),
+                "1.5b".into(),
+                "--offline".into(),
+                "--json".into(),
+            ],
+            Some(&tmp_home),
+        );
+        assert_eq!(rc_list, EXIT_OK);
+
+        let rc_infer = run_cli_from_args(
+            &[
+                "cocursive".into(),
+                "infer-local".into(),
+                "--model".into(),
+                "qwen2.5-coder-1.5b".into(),
+                "--prompt".into(),
+                "fn add(".into(),
+                "--max-tokens".into(),
+                "2".into(),
+                "--threads".into(),
+                "2".into(),
+                "--json".into(),
+            ],
+            Some(&tmp_home),
+        );
+        assert_eq!(rc_infer, EXIT_OK);
+
+        // 3. Verify `"fwht_8bit"` output mode + dynamic `error_beta` update on 1.5B (`hidden = 1536`) engine!
+        let ident = NodeIdentity::load_or_create(&paths.identity_key_file).unwrap();
+        let eng = MultiThreadQwenEngine::load_slice_from_shards_dir_supervised(
+            &dir_15b,
+            LayerSliceSpec::Auto,
+            64,
+            None,
+        )
+        .expect("load 1.5b engine");
+        assert_eq!(eng.model_id(), "qwen2.5-coder-1.5b");
+        let eng_arc = Arc::new(Mutex::new(eng));
+        let shared = WsDispatcherShared {
+            stop: AtomicBool::new(false),
+            allow_compute: AtomicBool::new(true),
+            paused: AtomicBool::new(false),
+            thermal_throttled: AtomicBool::new(false),
+            ws_connected: AtomicBool::new(true),
+            pool_schedule: Mutex::new(WorkerPoolScheduleConfig {
+                active_threads: 2,
+                target_pin_cpus: Vec::new(),
+                nice_increment: 0,
+                cpu_limit_pct: 100,
+            }),
+            control_file: paths.control_file.clone(),
+            rtt_ms_x10: AtomicU64::new(40),
+            pause_temp_c_x10: AtomicU64::new(850),
+            infer_requests_served: AtomicU64::new(0),
+            infer_tokens_generated: AtomicU64::new(0),
+            last_infer_event: Mutex::new(None),
+        };
+        let mut therm = LinuxThermalController::new(85.0);
+
+        let stage_req_8bit = WsSignalEnvelope::InferStageRequest {
+            stage_req_id: "sreq_8bit_15b".into(),
+            request_id: "inf_8bit_beta_01".into(),
+            model_id: "qwen2.5-coder-1.5b".into(),
+            layer_start: 0,
+            layer_end: 1,
+            total_model_layers: 2,
+            start_pos: 0,
+            batch_len: 3,
+            token_ids: vec![65, 66, 67],
+            fwht_packets_hex: None,
+            packet_wire_len: None,
+            output_mode: "fwht_8bit".into(),
+            temperature: 0.0,
+            sample_seed: 0,
+            error_beta: Some(0.82),
+        };
+        let resp = handle_inbound_stage_request(
+            stage_req_8bit,
+            &Some(Arc::clone(&eng_arc)),
+            &ident,
+            &mut therm,
+            &shared,
+        )
+        .expect("8bit stage response");
+        match resp {
+            WsSignalEnvelope::InferStageResponse {
+                ok,
+                fwht_packets_hex: Some(hex_out),
+                packet_wire_len: Some(pkt_len),
+                hop_commitment: Some(comm),
+                ..
+            } => {
+                assert!(ok);
+                let expected_pkt_len = estimate_packet_wire_bytes(hidden, QuantBits::Bits8);
+                assert_eq!(pkt_len, expected_pkt_len);
+                let raw = hex_to_bytes(&hex_out).unwrap();
+                assert_eq!(raw.len(), 3 * expected_pkt_len);
+                let decoded_pkt =
+                    CompressedResidualPacket::from_wire_bytes(&raw[..expected_pkt_len]).unwrap();
+                assert_eq!(decoded_pkt.bits, QuantBits::Bits8);
+                assert_eq!(decoded_pkt.orig_dim, hidden);
+                comm.verify().expect("valid Ed25519 signature on 8-bit 1.5B hop");
+            }
+            other => panic!("unexpected 8-bit stage response: {other:?}"),
+        }
+        let beta_now = eng_arc
+            .lock()
+            .unwrap()
+            .session_codec_beta("inf_8bit_beta_01")
+            .expect("session present");
+        assert!(
+            (beta_now - 0.82).abs() < 1e-5,
+            "expected dynamic error_beta 0.82, got {beta_now}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_home);
     }

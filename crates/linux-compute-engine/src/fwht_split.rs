@@ -425,6 +425,18 @@ impl FwhtErrorFeedbackCodec {
         }
     }
 
+    #[inline]
+    pub fn beta(&self) -> f32 {
+        self.beta
+    }
+
+    #[inline]
+    pub fn set_beta(&mut self, beta: f32) {
+        if beta.is_finite() {
+            self.beta = beta.clamp(0.0, 0.98);
+        }
+    }
+
     pub fn encode_residual(
         &mut self,
         delta_h: &[f32],

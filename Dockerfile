@@ -1,9 +1,9 @@
 # Minimal Zero-Trust Rootless Container (`FROM scratch` + Static musl + Embedded Mozilla WebPKI)
 # Build:
-#   docker build -t cocursive-linux:v0.6.0 .
+#   docker build -t cocursive-linux:v0.6.1 .
 # Run (cgroups v2 CPU & RAM bounded, non-root UID 65532):
 #   docker run -d --name cocursive-node --cpus="4.0" --memory="2g" \
-#     -v cocursive_state:/data cocursive-linux:v0.6.0 start --headless --enable-inference
+#     -v cocursive_state:/data cocursive-linux:v0.6.1 start --headless --enable-inference
 
 FROM rust:1.101-alpine AS builder
 RUN apk add --no-cache build-base musl-dev

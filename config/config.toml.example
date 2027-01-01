@@ -1,5 +1,5 @@
 # ~/.config/cocursive/config.toml (chmod 0600)
-# Example configuration for CoCursive Linux Zero-Trust Node (v0.5.0)
+# Example configuration for CoCursive Linux Zero-Trust Node (v0.6.1)
 
 # Coordinator endpoint (public hosts strictly require https://)
 server_url = "https://cocursive.com"

@@ -6,6 +6,7 @@ use linux_hardware_guard::os_affinity::{
     atomic_write_file_secure, enforce_dir_mode_0700, enforce_file_mode_0600,
 };
 use linux_hardware_guard::topology::{canonical_platform_tag, ComputeProfile, ThreadControlConfig};
+use linux_mesh_client::protocol::normalize_allowlisted_model_id;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fmt;
@@ -14,9 +15,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_LINUX_VERSION_CODE: u32 = 12;
+pub const CURRENT_LINUX_VERSION_CODE: u32 = 13;
 pub const CURRENT_LINUX_VERSION_NAME: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_SERVER_URL: &str = "https://cocursive.com";
+pub const DEFAULT_MODEL_ID: &str = "qwen2.5-coder-0.5b";
 
 pub fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -116,6 +118,27 @@ impl NodePaths {
         }
         self.shards_dir.clone()
     }
+
+    /// Resolves the canonical on-disk shards directory for an allowlisted `model_id`:
+    /// - `"qwen2.5-coder-0.5b"` -> `<data_dir>/models/shards` (zero re-download for upgraded v0.6.0 nodes!)
+    /// - `"qwen2.5-coder-1.5b"` / `"qwen2.5-coder-3b"` -> `<data_dir>/models/shards/<model_id>`
+    pub fn shards_dir_for_model(&self, model_id: &str) -> PathBuf {
+        let canon = normalize_allowlisted_model_id(model_id).unwrap_or(DEFAULT_MODEL_ID);
+        if canon == DEFAULT_MODEL_ID {
+            self.shards_dir.clone()
+        } else {
+            self.shards_dir.join(canon)
+        }
+    }
+
+    pub fn effective_shards_dir_for_model(&self, model_id: &str) -> PathBuf {
+        let canon = normalize_allowlisted_model_id(model_id).unwrap_or(DEFAULT_MODEL_ID);
+        if canon == DEFAULT_MODEL_ID {
+            self.effective_shards_dir()
+        } else {
+            self.shards_dir.join(canon)
+        }
+    }
 }
 
 pub fn detect_default_node_name() -> String {
@@ -154,12 +177,19 @@ pub struct NodeConfig {
     pub max_temp_c: f32,
     pub proposals_per_thread: usize,
     pub trusted_manifest_pubkey_hex: String,
+    /// Allowlisted model ID (`"qwen2.5-coder-0.5b"` | `"qwen2.5-coder-1.5b"` | `"qwen2.5-coder-3b"`).
+    #[serde(default = "default_model_id")]
+    pub model_id: String,
     /// Layer-range slice policy (`"auto"` or `"START..END"`, e.g. `"0..24"` or `"0..12"`).
     #[serde(default = "default_layers_spec")]
     pub layers: String,
     /// Platform power tier (`"backbone_24x7"` | `"docked_wifi_ac"` | `"battery_mobile"`).
     #[serde(default = "default_power_tier")]
     pub power_tier: String,
+}
+
+fn default_model_id() -> String {
+    DEFAULT_MODEL_ID.to_string()
 }
 
 fn default_layers_spec() -> String {
@@ -185,6 +215,7 @@ impl Default for NodeConfig {
             max_temp_c: 0.0,
             proposals_per_thread: 16,
             trusted_manifest_pubkey_hex: String::new(),
+            model_id: default_model_id(),
             layers: default_layers_spec(),
             power_tier: default_power_tier(),
         }
@@ -254,6 +285,7 @@ impl NodeConfig {
              max_temp_c = {:.1}\n\
              proposals_per_thread = {}\n\
              trusted_manifest_pubkey_hex = \"{}\"\n\
+             model_id = \"{}\"\n\
              layers = \"{}\"\n\
              power_tier = \"{}\"\n",
             escape_toml_str(&self.server_url),
@@ -268,6 +300,7 @@ impl NodeConfig {
             self.max_temp_c,
             self.proposals_per_thread,
             escape_toml_str(&self.trusted_manifest_pubkey_hex),
+            escape_toml_str(&self.model_id),
             escape_toml_str(&self.layers),
             escape_toml_str(&self.power_tier)
         )
@@ -308,6 +341,11 @@ impl NodeConfig {
                 }
                 "trusted_manifest_pubkey_hex" => {
                     cfg.trusted_manifest_pubkey_hex = val.to_string();
+                }
+                "model_id" if !val.is_empty() => {
+                    if let Ok(canon) = normalize_allowlisted_model_id(val) {
+                        cfg.model_id = canon.to_string();
+                    }
                 }
                 "layers" if !val.is_empty() => {
                     cfg.layers = val.to_string();
